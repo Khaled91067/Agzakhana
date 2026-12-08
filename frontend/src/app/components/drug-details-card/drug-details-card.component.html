@@ -1,0 +1,383 @@
+@if (isLoading()) {
+  <section class="mt-6 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm shadow-slate-900/[0.04] transition-colors dark:border-slate-800 dark:bg-slate-900 dark:shadow-none sm:p-6" aria-busy="true">
+    <div class="flex flex-col gap-5 sm:flex-row sm:items-start">
+      <div class="skeleton-shimmer h-28 w-28 shrink-0 rounded-xl sm:h-32 sm:w-32"></div>
+      <div class="flex-1 space-y-3">
+        <div class="skeleton-shimmer h-6 w-2/3 rounded"></div>
+        <div class="skeleton-shimmer h-5 w-1/3 rounded"></div>
+        <div class="skeleton-shimmer h-4 w-1/2 rounded"></div>
+      </div>
+    </div>
+    <div class="mt-6 grid grid-cols-2 gap-3.5 sm:grid-cols-4">
+      @for (n of [1, 2, 3, 4]; track n) {
+        <div class="skeleton-shimmer h-16 rounded-xl"></div>
+      }
+    </div>
+  </section>
+} @else if (drug(); as d) {
+  <section class="mt-6 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm shadow-slate-900/[0.04] transition-colors dark:border-slate-800 dark:bg-slate-900 dark:shadow-none sm:p-6">
+    <!-- Header Row -->
+    <div class="flex flex-col justify-between gap-5 border-b border-slate-200/80 pb-5 dark:border-slate-800 sm:flex-row sm:items-start sm:pb-6">
+      <div class="flex items-start gap-3.5 sm:gap-4">
+        <app-drug-thumbnail
+          [drugId]="d.id"
+          [imageUrl]="d.imageUrl"
+          [route]="d.route"
+          [alt]="d.commercialNameEn"
+          size="lg"
+        />
+
+        @if (i18n.pickName(d.baseBrandName || d.commercialNameEn, d.baseBrandNameAr || d.commercialNameAr); as brandName) {
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-lg font-bold tracking-tight text-[#0F172A] dark:text-slate-100 sm:text-2xl">
+                {{ brandName.primary }}
+              </h2>
+              @if (d.dosageLabel || d.concentration) {
+                <span
+                  dir="ltr"
+                  class="inline-flex items-center rounded-md bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-[#0B1F3A] ring-1 ring-blue-200/80 dark:bg-blue-950/60 dark:text-blue-200 dark:ring-blue-800/70"
+                >
+                  {{ d.dosageLabel || d.concentration }}
+                </span>
+              }
+              @if (d.categoryNameEn || d.categoryNameAr) {
+                <span
+                  class="inline-flex items-center gap-1.5 rounded-md bg-[#0B1F3A] px-2.5 py-0.5 text-xs font-semibold text-white dark:bg-slate-800 dark:text-slate-100 dark:ring-1 dark:ring-slate-700"
+                >
+                  <span>{{ i18n.pickName(d.categoryNameEn, d.categoryNameAr).primary }}</span>
+                </span>
+              }
+            </div>
+
+            @if (i18n.isRtl()) {
+              @if (d.baseBrandNameAr && d.commercialNameAr && d.commercialNameAr !== d.baseBrandNameAr) {
+                <p class="mt-1 text-xs font-medium text-[#475569] text-start dark:text-slate-400">
+                  {{ d.commercialNameAr }}
+                </p>
+              }
+            } @else {
+              @if (d.baseBrandName && d.commercialNameEn !== d.baseBrandName) {
+                <p dir="ltr" class="mt-1 text-xs font-medium text-[#475569] text-start dark:text-slate-400">
+                  {{ d.commercialNameEn }}
+                </p>
+              }
+            }
+
+            @if (d.scientificNameRaw) {
+              <p dir="ltr" class="mt-1 text-xs font-medium text-[#475569] text-start dark:text-slate-400 sm:text-sm">
+                {{ d.scientificNameRaw }}
+              </p>
+            }
+          </div>
+        }
+      </div>
+
+      <!-- Reference Price + Primary CTA -->
+      <div class="flex shrink-0 flex-row flex-wrap items-center justify-between gap-3 sm:flex-col sm:items-end">
+        <div class="rounded-xl bg-slate-100/85 px-4 py-2.5 text-start ring-1 ring-slate-200/90 dark:bg-slate-800/80 dark:ring-slate-700 sm:text-end">
+          <span class="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+            {{ i18n.t('details.referencePrice') }}
+          </span>
+          <span class="tabular-price mt-0.5 block text-xl font-bold text-[#0B1F3A] dark:text-white sm:text-2xl">
+            <bdi>{{ formatPrice(d.referencePriceEgp) }}</bdi>
+          </span>
+        </div>
+
+        <button
+          type="button"
+          (click)="addToCart.emit(d)"
+          [disabled]="isInCart()"
+          class="inline-flex min-h-[40px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold shadow-2xs transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+          [ngClass]="
+            isInCart()
+              ? 'bg-blue-50 text-[#0B1F3A] ring-1 ring-blue-200 dark:bg-blue-950/60 dark:text-blue-200 dark:ring-blue-800'
+              : 'bg-[#0B1F3A] text-white hover:bg-[#16325B] dark:bg-blue-600 dark:hover:bg-blue-500'
+          "
+        >
+          {{ isInCart() ? i18n.t('common.added') : i18n.t('details.addToPrescription') }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Sibling Dosage Selector Bar (capped to 4 with +N more toggle, no inline prices) -->
+    @if (d.siblingVariants && d.siblingVariants.length > 1) {
+      <div class="mt-4 border-b border-slate-200/80 pb-4 dark:border-slate-800">
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <span class="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+            {{ i18n.t('details.availableDosages', { count: d.siblingVariants.length }) }}
+          </span>
+        </div>
+        <div class="flex flex-wrap gap-2" role="group" [attr.aria-label]="i18n.t('details.switchDosageLabel')">
+          @for (variant of visibleSiblingVariants(); track variant.id) {
+            <button
+              type="button"
+              (click)="onVariantClick(variant)"
+              [attr.aria-pressed]="variant.id === d.id"
+              [attr.title]="variant.stockStatus === 'out_of_stock' ? i18n.t('common.outOfStockTooltip') : variant.fullName"
+              dir="ltr"
+              class="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+              [ngClass]="getVariantChipClasses(variant, variant.id === d.id)"
+            >
+              @if (variant.stockStatus === 'out_of_stock') {
+                <span
+                  class="h-1.5 w-1.5 shrink-0 rounded-full"
+                  [ngClass]="variant.id === d.id ? 'bg-red-400' : 'bg-red-500'"
+                ></span>
+              }
+              <span>{{ variant.dosageLabel }}</span>
+            </button>
+          }
+          @if (d.siblingVariants.length > maxCollapsedChips) {
+            <button
+              type="button"
+              (click)="toggleDosagesExpanded()"
+              class="inline-flex min-h-[34px] items-center rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs font-semibold text-[#2563EB] transition hover:border-[#2563EB]/50 hover:bg-blue-50 dark:border-blue-800/70 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-950"
+            >
+              {{ isDosagesExpanded() ? i18n.t('common.showLess') : i18n.t('common.moreCount', { count: d.siblingVariants.length - maxCollapsedChips }) }}
+            </button>
+          }
+        </div>
+      </div>
+    }
+
+    <!-- Metadata Grid -->
+    <dl class="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div class="rounded-xl border border-slate-200/80 bg-slate-100/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+        <dt class="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">{{ i18n.t('details.manufacturer') }}</dt>
+        <dd dir="ltr" class="mt-1 text-sm font-semibold text-[#0F172A] text-start dark:text-slate-100">
+          {{ d.manufacturer || i18n.t('app.na') }}
+        </dd>
+      </div>
+      <div class="rounded-xl border border-slate-200/80 bg-slate-100/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+        <dt class="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">{{ i18n.t('details.drugClass') }}</dt>
+        <dd class="mt-1 text-sm font-semibold text-[#0F172A] dark:text-slate-100">
+          {{ d.drugClass || i18n.t('app.na') }}
+        </dd>
+      </div>
+      <div class="rounded-xl border border-slate-200/80 bg-slate-100/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+        <dt class="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">{{ i18n.t('details.route') }}</dt>
+        <dd class="mt-1 text-sm font-semibold text-[#0F172A] dark:text-slate-100">
+          {{ i18n.routeLabel(d.route) }}
+        </dd>
+      </div>
+      <div class="rounded-xl border border-slate-200/80 bg-slate-100/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+        <dt class="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">{{ i18n.t('details.concentration') }}</dt>
+        <dd dir="ltr" class="mt-1 text-sm font-semibold text-[#0F172A] text-start dark:text-slate-100">
+          {{ d.concentration || i18n.t('app.na') }}
+        </dd>
+      </div>
+    </dl>
+
+    <!-- Active Ingredients -->
+    <div class="mt-5">
+      <h3 class="text-xs font-semibold uppercase tracking-wider text-[#475569] dark:text-slate-400">
+        {{ i18n.t('details.activeIngredients') }}
+      </h3>
+      @if (d.activeIngredients.length > 0) {
+        <ul class="mt-2.5 flex flex-wrap gap-2">
+          @for (ingredient of d.activeIngredients; track ingredient) {
+            <li
+              dir="ltr"
+              class="rounded-lg bg-blue-50 px-3 py-1 text-xs font-semibold text-[#0B1F3A] ring-1 ring-blue-200/80 dark:bg-blue-950/60 dark:text-blue-200 dark:ring-blue-800/70"
+            >
+              {{ ingredient }}
+            </li>
+          }
+        </ul>
+      } @else {
+        <p class="mt-2 text-sm text-[#475569] dark:text-slate-400">
+          {{ i18n.t('details.noActiveIngredients') }}
+        </p>
+      }
+    </div>
+
+    <!-- Integrated Pharmacy Availability Panel -->
+    <div class="mt-6 border-t border-slate-200/80 pt-5 dark:border-slate-800">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-sm font-bold text-[#0F172A] dark:text-slate-100">{{ i18n.t('details.pharmacyAvailability') }}</h3>
+            @if (isCheckingAvailability()) {
+              <span
+                role="status"
+                class="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-[#0B1F3A] ring-1 ring-blue-200/80 dark:bg-blue-950/60 dark:text-blue-200 dark:ring-blue-800/70"
+              >
+                <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-[#2563EB] dark:bg-blue-400"></span>
+                {{ i18n.t('details.checkingPill') }}
+              </span>
+            } @else if (availability(); as avail) {
+              @if (avail.pharmacies.length > 0) {
+                <span class="tabular-price inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-[#0F172A] ring-1 ring-slate-200/80 dark:bg-slate-800 dark:text-slate-200 dark:ring-slate-700">
+                  {{ i18n.t('details.availableSummary', { inStock: inStockPharmacies().length, total: avail.pharmacies.length }) }}
+                </span>
+              }
+            }
+          </div>
+          @if (availability(); as avail) {
+            <p class="mt-0.5 text-xs text-[#475569] dark:text-slate-400">
+              {{ i18n.t('details.queryLabel') }} <span dir="ltr" class="font-semibold text-[#0F172A] dark:text-slate-200">{{ avail.searchQueryUsed }}</span>
+            </p>
+          } @else {
+            <p class="mt-0.5 text-xs text-[#475569] dark:text-slate-400">
+              {{ i18n.t('details.checkingStock') }}
+            </p>
+          }
+        </div>
+
+        <button
+          type="button"
+          (click)="forceRefresh.emit()"
+          [disabled]="isCheckingAvailability()"
+          class="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-slate-300/90 bg-white px-3.5 py-2 text-xs font-semibold text-[#0F172A] shadow-2xs transition hover:border-slate-400/70 hover:bg-slate-100 disabled:cursor-wait disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-slate-500 dark:hover:bg-slate-700"
+        >
+          <svg
+            aria-hidden="true"
+            class="h-3.5 w-3.5"
+            [class.animate-spin]="isCheckingAvailability()"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+            <path d="M21 3v5h-5" />
+          </svg>
+          {{ i18n.t('details.forceRefresh') }}
+        </button>
+      </div>
+
+      @if (availabilityError()) {
+        <div role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-sm text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-200">
+          {{ availabilityError() }}
+        </div>
+      }
+
+      @if (isCheckingAvailability()) {
+        <div class="mt-4 grid gap-3.5 md:grid-cols-3" aria-busy="true">
+          @for (n of [1, 2, 3]; track n) {
+            <div class="rounded-xl border border-slate-200/80 bg-slate-100/80 p-4 dark:border-slate-800 dark:bg-slate-800/50">
+              <div class="flex items-center justify-between gap-2">
+                <div class="skeleton-shimmer h-4 w-1/2 rounded"></div>
+                <div class="skeleton-shimmer h-5 w-16 rounded-full"></div>
+              </div>
+              <div class="mt-4 flex items-baseline justify-between">
+                <div class="skeleton-shimmer h-6 w-24 rounded"></div>
+                <div class="skeleton-shimmer h-4 w-16 rounded"></div>
+              </div>
+              <div class="mt-4 flex items-center justify-between border-t border-slate-200/60 pt-3 dark:border-slate-700">
+                <div class="skeleton-shimmer h-4 w-20 rounded"></div>
+                <div class="skeleton-shimmer h-4 w-16 rounded"></div>
+              </div>
+            </div>
+          }
+        </div>
+      } @else if (availability(); as avail) {
+        @if (inStockPharmacies().length > 0) {
+          <div class="mt-4 grid gap-3.5 md:grid-cols-3">
+            @for (pharmacy of inStockPharmacies(); track pharmacy.pharmacyId) {
+              <article
+                class="flex flex-col justify-between rounded-xl border p-4 transition"
+                [ngClass]="
+                  $first
+                    ? 'border-emerald-300 bg-emerald-50/60 shadow-2xs hover:border-emerald-400 hover:bg-emerald-50/85 dark:border-emerald-800/70 dark:bg-emerald-950/20 dark:shadow-none dark:hover:border-emerald-700 dark:hover:bg-emerald-950/30'
+                    : 'border-slate-200/90 bg-slate-100/75 hover:border-slate-300 hover:bg-white hover:shadow-xs dark:border-slate-800 dark:bg-slate-800/50 dark:hover:border-slate-600 dark:hover:bg-slate-800 dark:hover:shadow-none'
+                "
+              >
+                <div>
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <h4 class="text-sm font-bold text-[#0F172A] dark:text-slate-100">{{ i18n.pharmacyName(pharmacy.pharmacyName) }}</h4>
+                        @if ($first) {
+                          <span class="inline-flex items-center rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-semibold text-white dark:bg-emerald-500 dark:text-slate-950">
+                            {{ i18n.t('details.lowestPrice') }}
+                          </span>
+                        }
+                      </div>
+                      @if (pharmacy.matchedProductName) {
+                        <p
+                          dir="auto"
+                          class="mt-0.5 truncate text-xs text-slate-600 text-start dark:text-slate-400"
+                          [attr.title]="pharmacy.matchedProductName"
+                        >
+                          {{ pharmacy.matchedProductName }}
+                        </p>
+                      }
+                    </div>
+                    <span
+                      class="inline-flex shrink-0 items-center rounded-md px-2 py-0.5 text-xs font-semibold"
+                      [ngClass]="getStatusBadge(pharmacy).classes"
+                    >
+                      {{ getStatusBadge(pharmacy).label }}
+                    </span>
+                  </div>
+
+                  <div class="mt-3.5 flex items-baseline justify-between gap-2">
+                    <div>
+                      <span class="block text-xs font-medium text-[#475569] dark:text-slate-400">{{ i18n.t('details.livePrice') }}</span>
+                      <span class="tabular-price text-lg font-bold text-[#0B1F3A] dark:text-white">
+                        <bdi>{{ formatPrice(pharmacy.livePriceEgp) }}</bdi>
+                      </span>
+                    </div>
+                    <div class="text-end">
+                      <span class="block text-xs font-medium text-[#475569] dark:text-slate-400">{{ i18n.t('details.delivery') }}</span>
+                      <span class="tabular-price text-xs font-semibold text-[#0F172A] dark:text-slate-200">
+                        <bdi>{{ formatPrice(pharmacy.deliveryFeeEgp) }}</bdi>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0] pt-3 dark:border-slate-700">
+                  <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span class="text-[#475569] dark:text-slate-400">{{ i18n.t('details.updatedAt', { date: formatCheckedAt(pharmacy.lastCheckedAt) }) }}</span>
+                  </div>
+
+                  @if (pharmacy.productUrl) {
+                    <a
+                      [href]="pharmacy.productUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] transition hover:text-[#0B1F3A] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] dark:text-blue-400 dark:hover:text-blue-300"
+                    >
+                      {{ i18n.t('details.viewProduct') }}
+                      <svg aria-hidden="true" class="h-3 w-3 rtl:-scale-x-100" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M15 3h6v6" />
+                        <path d="M10 14 21 3" />
+                        <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                      </svg>
+                    </a>
+                  }
+                </div>
+              </article>
+            }
+          </div>
+        } @else {
+          <div
+            role="status"
+            class="mt-4 flex flex-col items-start justify-between gap-2 rounded-xl border border-slate-200/90 bg-slate-100/80 p-4 dark:border-slate-800 dark:bg-slate-800/50 sm:flex-row sm:items-center"
+          >
+            <div class="flex items-start gap-3">
+              <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white text-[#475569] ring-1 ring-[#E2E8F0] dark:bg-slate-900 dark:text-slate-400 dark:ring-slate-700">
+                <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="10" />
+                  <path d="M12 8v4" />
+                  <path d="M12 16h.01" />
+                </svg>
+              </div>
+              <div>
+                <p class="text-sm font-semibold text-[#0F172A] dark:text-slate-100">
+                  {{ i18n.t('details.outOfStockTitle') }}
+                </p>
+              </div>
+            </div>
+            <span class="text-xs font-medium text-[#2563EB] dark:text-blue-400">
+              {{ i18n.t('details.outOfStockHint') }}
+            </span>
+          </div>
+        }
+      }
+    </div>
+  </section>
+}

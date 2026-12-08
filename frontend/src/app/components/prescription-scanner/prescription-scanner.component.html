@@ -1,0 +1,447 @@
+@if (isOpen()) {
+  <div
+    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="scanner-modal-title"
+  >
+    <!-- Backdrop -->
+    <div
+      (click)="handleClose()"
+      class="animate-fade-in fixed inset-0 overflow-hidden overscroll-contain bg-[#0B1F3A]/50 backdrop-blur-xs transition-opacity dark:bg-black/70"
+    ></div>
+
+    <!-- Modal Panel -->
+    <div
+      #scannerPanel
+      tabindex="-1"
+      class="animate-scale-in relative z-10 flex max-h-[92vh] w-full flex-col overflow-hidden overscroll-contain rounded-t-2xl bg-white shadow-2xl focus:outline-none sm:max-w-2xl sm:rounded-2xl dark:bg-slate-900 dark:ring-1 dark:ring-slate-800"
+    >
+      <!-- Header -->
+      <div class="flex items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#0B1F3A] px-4 py-4 text-white sm:px-6 dark:border-slate-800">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 id="scanner-modal-title" class="text-base font-bold sm:text-lg">
+              {{ i18n.t('scanner.title') }}
+            </h2>
+          </div>
+          <p class="mt-0.5 text-xs text-blue-100/85">
+            {{ i18n.t('scanner.subtitle') }}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          (click)="handleClose()"
+          [attr.aria-label]="i18n.t('scanner.closeLabel')"
+          class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-blue-100 transition hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-8 sm:w-8"
+        >
+          <svg aria-hidden="true" class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Body -->
+      <div class="flex-1 space-y-5 overflow-y-auto overscroll-contain p-4 sm:p-6">
+        <!-- Hidden Native Mobile Camera Fallback Input -->
+        <input
+          #nativeCameraInput
+          type="file"
+          accept="image/*"
+          capture="environment"
+          (change)="onFileInputChange($event)"
+          class="sr-only"
+        />
+
+        <!-- Live Camera Viewfinder OR Upload / Dropzone -->
+        @if (isCameraOpen()) {
+          <div class="overflow-hidden rounded-2xl border border-[#E2E8F0] bg-slate-950 shadow-sm dark:border-slate-700">
+            <div class="relative aspect-[4/3] w-full max-h-[340px] bg-black">
+              <video
+                #cameraVideo
+                autoplay
+                playsinline
+                muted
+                class="h-full w-full object-cover"
+              ></video>
+
+              <!-- Subtle framing guide -->
+              <div class="pointer-events-none absolute inset-4 rounded-xl border-2 border-dashed border-white/40"></div>
+
+              @if (isStartingCamera()) {
+                <div class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/80 text-white">
+                  <svg aria-hidden="true" class="h-6 w-6 animate-spin text-blue-400" viewBox="0 0 24 24" fill="none">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+                  </svg>
+                  <span class="text-xs font-medium text-blue-100">{{ i18n.t('scanner.openingCamera') }}</span>
+                </div>
+              }
+            </div>
+
+            <!-- Camera Controls -->
+            <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-900 px-4 py-3">
+              <button
+                type="button"
+                (click)="cancelCamera()"
+                class="inline-flex min-h-[38px] items-center rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+              >
+                {{ i18n.t('scanner.cancel') }}
+              </button>
+
+              <div class="flex items-center gap-2">
+                @if (hasMultipleCameras()) {
+                  <button
+                    type="button"
+                    (click)="switchCamera()"
+                    [disabled]="isStartingCamera()"
+                    [attr.aria-label]="i18n.t('scanner.switchCameraLabel')"
+                    class="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                  >
+                    <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                      <path d="M3 3v5h5" />
+                      <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                      <path d="M16 16h5v5" />
+                    </svg>
+                    {{ i18n.t('scanner.switchCamera') }}
+                  </button>
+                }
+
+                <button
+                  type="button"
+                  (click)="capturePhoto()"
+                  [disabled]="isStartingCamera()"
+                  class="inline-flex min-h-[38px] items-center gap-2 rounded-xl bg-[#2563EB] px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-blue-500 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                >
+                  <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                    <circle cx="12" cy="13" r="3" />
+                  </svg>
+                  {{ i18n.t('scanner.capture') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        } @else {
+          <div
+            (dragover)="onDragOver($event)"
+            (dragleave)="onDragLeave($event)"
+            (drop)="onDrop($event)"
+            class="relative rounded-2xl border-2 border-dashed p-5 text-center transition"
+            [ngClass]="
+              isDragging()
+                ? 'border-[#2563EB] bg-blue-50/70 dark:bg-blue-950/30'
+                : 'border-[#E2E8F0] bg-[#F8FAFC] hover:border-[#0B1F3A]/40 dark:border-slate-700 dark:bg-slate-800/60 dark:hover:border-slate-600'
+            "
+          >
+            @if (previewUrl()) {
+              <div class="flex flex-col items-center gap-4 sm:flex-row sm:text-start">
+                <img
+                  [src]="previewUrl()!"
+                  [alt]="i18n.t('scanner.previewAlt')"
+                  class="h-28 w-28 shrink-0 rounded-xl border border-[#E2E8F0] bg-white object-cover shadow-2xs dark:border-slate-700 dark:bg-slate-900"
+                />
+                <div class="min-w-0 flex-1">
+                  <p dir="ltr" class="truncate text-sm font-bold text-[#0F172A] text-start dark:text-slate-100">{{ selectedFileName() }}</p>
+                  <p class="mt-0.5 text-xs text-[#475569] dark:text-slate-400">
+                    {{ i18n.t('scanner.readyHint') }}
+                  </p>
+                  <div class="mt-3 flex flex-wrap justify-center gap-2 sm:justify-start">
+                    <label
+                      class="inline-flex min-h-[36px] cursor-pointer items-center rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] transition hover:border-[#0B1F3A]/40 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-800"
+                    >
+                      {{ i18n.t('scanner.changePhoto') }}
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        (change)="onFileInputChange($event)"
+                        class="sr-only"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      (click)="rotateImage()"
+                      [disabled]="isScanning() || isRotating()"
+                      class="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] transition hover:border-[#0B1F3A]/40 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-800"
+                    >
+                      <svg aria-hidden="true" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                        <path d="M21 3v5h-5" />
+                      </svg>
+                      {{ i18n.t('scanner.rotate90') }}
+                    </button>
+                    <button
+                      type="button"
+                      (click)="openCamera()"
+                      [disabled]="isScanning()"
+                      class="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] transition hover:border-[#0B1F3A]/40 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-800"
+                    >
+                      <svg aria-hidden="true" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                        <circle cx="12" cy="13" r="3" />
+                      </svg>
+                      {{ i18n.t('scanner.useCamera') }}
+                    </button>
+                    <button
+                      type="button"
+                      (click)="runScan()"
+                      [disabled]="isScanning()"
+                      class="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-[#16325B] disabled:cursor-wait disabled:opacity-60 dark:bg-[#2563EB] dark:hover:bg-blue-500"
+                    >
+                      @if (isScanning()) {
+                        <svg aria-hidden="true" class="h-3.5 w-3.5 animate-spin" viewBox="0 0 24 24" fill="none">
+                          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+                        </svg>
+                        {{ i18n.t('scanner.scanning') }}
+                      } @else {
+                        {{ i18n.t('scanner.rescan') }}
+                      }
+                    </button>
+                  </div>
+                </div>
+              </div>
+            } @else {
+              <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-white text-[#0B1F3A] shadow-2xs ring-1 ring-[#E2E8F0] dark:bg-slate-900 dark:text-blue-300 dark:ring-slate-700">
+                <svg aria-hidden="true" class="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" x2="12" y1="3" y2="15" />
+                </svg>
+              </div>
+              <p class="mt-3 text-sm font-bold text-[#0F172A] dark:text-slate-100">
+                {{ i18n.t('scanner.dropTitle') }}
+              </p>
+              <p class="mt-1 text-xs text-[#475569] dark:text-slate-400">
+                {{ i18n.t('scanner.dropHint') }}
+              </p>
+              <div class="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                <label
+                  class="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl bg-[#0B1F3A] px-5 py-2 text-xs font-bold text-white shadow-2xs transition hover:bg-[#16325B] dark:bg-[#2563EB] dark:hover:bg-blue-500"
+                >
+                  {{ i18n.t('scanner.chooseImage') }}
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    (change)="onFileInputChange($event)"
+                    class="sr-only"
+                  />
+                </label>
+                <button
+                  type="button"
+                  (click)="openCamera()"
+                  class="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-[#0B1F3A] bg-white px-4 py-2 text-xs font-bold text-[#0B1F3A] shadow-2xs transition hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                >
+                  <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                    <circle cx="12" cy="13" r="3" />
+                  </svg>
+                  {{ i18n.t('scanner.useCamera') }}
+                </button>
+              </div>
+            }
+          </div>
+        }
+
+        <!-- Camera Error Banner (with native device camera fallback) -->
+        @if (cameraError()) {
+          <div role="alert" class="flex flex-col items-start justify-between gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 sm:flex-row sm:items-center dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <p class="leading-relaxed">{{ cameraError() }}</p>
+            <button
+              type="button"
+              (click)="triggerNativeCamera()"
+              class="shrink-0 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-950/60"
+            >
+              {{ i18n.t('scanner.openDeviceCamera') }}
+            </button>
+          </div>
+        }
+
+        <!-- Error Banner -->
+        @if (scanError()) {
+          <div role="alert" class="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-sm text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/50 dark:text-rose-300">
+            {{ scanError() }}
+          </div>
+        }
+
+        <!-- Scanning Skeleton -->
+        @if (isScanning()) {
+          <div class="space-y-3" aria-busy="true">
+            <div class="flex items-center gap-2 text-xs font-semibold text-[#0B1F3A] dark:text-blue-300">
+              <svg aria-hidden="true" class="h-4 w-4 animate-spin text-[#2563EB] dark:text-blue-400" viewBox="0 0 24 24" fill="none">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+              </svg>
+              {{ i18n.t('scanner.analyzing') }}
+            </div>
+            @for (n of [1, 2]; track n) {
+              <div class="rounded-xl border border-[#E2E8F0] bg-white p-4 dark:border-slate-800 dark:bg-slate-800/60">
+                <div class="skeleton-shimmer h-4 w-1/2 rounded"></div>
+                <div class="mt-3 flex items-center gap-3">
+                  <div class="skeleton-shimmer h-11 w-11 rounded-lg"></div>
+                  <div class="flex-1 space-y-2">
+                    <div class="skeleton-shimmer h-3.5 w-2/3 rounded"></div>
+                    <div class="skeleton-shimmer h-3 w-1/3 rounded"></div>
+                  </div>
+                </div>
+              </div>
+            }
+          </div>
+        }
+
+        <!-- Scan Results -->
+        @if (scanResult(); as res) {
+          @if (res.notes) {
+            <div class="rounded-xl border border-blue-200/80 bg-blue-50/70 p-3 text-xs text-[#0B1F3A] dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200">
+              <strong class="font-bold">{{ i18n.t('scanner.aiNote') }}</strong> {{ res.notes }}
+            </div>
+          }
+
+          @if (res.items.length === 0) {
+            <div class="rounded-2xl border border-dashed border-[#E2E8F0] bg-[#F8FAFC] p-6 text-center dark:border-slate-700 dark:bg-slate-800/60">
+              <p class="text-sm font-bold text-[#0F172A] dark:text-slate-100">{{ i18n.t('scanner.noItemsTitle') }}</p>
+              <p class="mt-1 text-xs text-[#475569] dark:text-slate-400">
+                {{ i18n.t('scanner.noItemsHint') }}
+              </p>
+            </div>
+          } @else {
+            <div class="space-y-3.5">
+              <div class="flex items-center justify-between">
+                <h3 class="text-xs font-bold uppercase tracking-wider text-[#475569] dark:text-slate-400">
+                  {{ i18n.t('scanner.extractedHeader', { count: res.items.length }) }}
+                </h3>
+                <span class="text-xs font-semibold text-[#0B1F3A] dark:text-blue-300">
+                  {{ i18n.t('scanner.selectedCount', { count: selectedCatalogDrugs().length }) }}
+                </span>
+              </div>
+
+              @for (item of res.items; track $index; let idx = $index) {
+                <article class="rounded-xl border border-[#E2E8F0] bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-800/50">
+                  <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div class="min-w-0">
+                      <p dir="auto" class="text-sm font-bold text-[#0F172A] text-start dark:text-slate-100">{{ item.extractedName }}</p>
+                      @if (item.rawText && item.rawText !== item.extractedName) {
+                        <p dir="auto" class="mt-0.5 text-xs text-[#475569] text-start dark:text-slate-400">{{ i18n.t('scanner.rawPrefix', { text: item.rawText }) }}</p>
+                      }
+                    </div>
+
+                    <span
+                      class="inline-flex shrink-0 items-center rounded-md px-2 py-0.5 text-xs font-semibold uppercase"
+                      [ngClass]="getConfidenceClasses(item.confidence)"
+                    >
+                      {{ getConfidenceLabel(item.confidence) }}
+                    </span>
+                  </div>
+
+                  @if (item.dosage || item.frequency) {
+                    <div class="mt-2 flex flex-wrap gap-1.5 text-xs">
+                      @if (item.dosage) {
+                        <span class="rounded-md bg-blue-50 px-2 py-0.5 font-semibold text-[#0B1F3A] ring-1 ring-blue-200/70 dark:bg-blue-950/50 dark:text-blue-200 dark:ring-blue-800/70">
+                          {{ i18n.t('scanner.dosagePrefix', { dosage: item.dosage }) }}
+                        </span>
+                      }
+                      @if (item.frequency) {
+                        <span class="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-[#475569] dark:bg-slate-800 dark:text-slate-300">
+                          {{ item.frequency }}
+                        </span>
+                      }
+                    </div>
+                  }
+
+                  <!-- Selectable Matched Catalog Drugs -->
+                  @if (item.matchedDrugs.length > 0) {
+                    <div class="mt-3 space-y-1.5 border-t border-slate-100 pt-3 dark:border-slate-700/80">
+                      <p class="text-xs font-semibold uppercase tracking-wider text-[#475569] dark:text-slate-400">
+                        {{ i18n.t('scanner.selectCatalogMatch') }}
+                      </p>
+                      @for (match of item.matchedDrugs; track match.id) {
+                        <button
+                          type="button"
+                          (click)="toggleMatchSelection(idx, match)"
+                          class="flex w-full items-center justify-between gap-3 rounded-xl border p-2.5 text-start transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+                          [ngClass]="
+                            isMatchSelected(idx, match.id)
+                              ? 'border-[#0B1F3A] bg-blue-50/50 ring-1 ring-[#0B1F3A] dark:border-blue-400 dark:bg-blue-950/40 dark:ring-blue-400'
+                              : 'border-[#E2E8F0] bg-[#F8FAFC] hover:border-[#0B1F3A]/40 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:hover:border-slate-600 dark:hover:bg-slate-900'
+                          "
+                        >
+                          <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                            <span
+                              class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border"
+                              [ngClass]="
+                                isMatchSelected(idx, match.id)
+                                  ? 'border-[#0B1F3A] bg-[#0B1F3A] text-white dark:border-blue-400 dark:bg-blue-500'
+                                  : 'border-slate-300 bg-white dark:border-slate-600 dark:bg-slate-800'
+                              "
+                            >
+                              @if (isMatchSelected(idx, match.id)) {
+                                <span class="h-1.5 w-1.5 rounded-full bg-white"></span>
+                              }
+                            </span>
+
+                            <app-drug-thumbnail
+                              [drugId]="match.id"
+                              [imageUrl]="match.imageUrl"
+                              [route]="match.route"
+                              [alt]="match.commercialNameEn"
+                              size="sm"
+                            />
+
+                            @if (i18n.pickName(match.commercialNameEn, match.commercialNameAr); as matchName) {
+                              <div class="min-w-0 flex-1">
+                                <p class="truncate text-xs font-bold text-[#0F172A] sm:text-sm dark:text-slate-100">
+                                  {{ matchName.primary }}
+                                </p>
+                              </div>
+                            }
+                          </div>
+
+                          <span class="tabular-price shrink-0 rounded-lg bg-white px-2 py-1 text-xs font-bold text-[#0B1F3A] ring-1 ring-[#E2E8F0] dark:bg-slate-800 dark:text-blue-300 dark:ring-slate-700">
+                            <bdi>{{ formatPrice(match.referencePriceEgp) }}</bdi>
+                          </span>
+                        </button>
+                      }
+                    </div>
+                  } @else {
+                    <p class="mt-2.5 border-t border-slate-100 pt-2.5 text-xs text-amber-800 dark:border-slate-700/80 dark:text-amber-300">
+                      {{ i18n.t('scanner.noCatalogMatch') }}
+                    </p>
+                  }
+                </article>
+              }
+            </div>
+          }
+
+          <!-- Disclaimer -->
+          <p class="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs leading-relaxed text-[#475569] dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-400">
+            {{ i18n.t('scanner.disclaimer') }}
+          </p>
+        }
+      </div>
+
+      <!-- Footer Actions -->
+      @if (scanResult() && selectedCatalogDrugs().length > 0) {
+        <div class="flex flex-col gap-2 border-t border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-end sm:px-6 dark:border-slate-800 dark:bg-slate-950/70">
+          <button
+            type="button"
+            (click)="emitSelected(false)"
+            class="min-h-[42px] rounded-xl border border-[#0B1F3A] bg-white px-4 py-2 text-xs font-bold text-[#0B1F3A] transition hover:bg-blue-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+          >
+            {{ i18n.t('scanner.addSelected', { count: selectedCatalogDrugs().length }) }}
+          </button>
+          <button
+            type="button"
+            (click)="emitSelected(true)"
+            class="inline-flex min-h-[42px] items-center justify-center gap-1 rounded-xl bg-[#0B1F3A] px-5 py-2 text-xs font-bold text-white shadow-2xs transition hover:bg-[#16325B] dark:bg-[#2563EB] dark:hover:bg-blue-500"
+          >
+            {{ i18n.t('scanner.addAndOptimize') }}
+            <span aria-hidden="true">{{ i18n.isRtl() ? '←' : '→' }}</span>
+          </button>
+        </div>
+      }
+    </div>
+  </div>
+}
