@@ -1,0 +1,33 @@
+<div class="min-h-screen flex flex-col overflow-x-hidden bg-[#F3F6FA] text-[#0F172A] transition-colors duration-200 dark:bg-slate-950 dark:text-slate-100">
+  <!-- Sticky Navy-Accented Navbar -->
+  <app-navbar
+    [isDark]="theme.isDark()"
+    [cartCount]="cart.count()"
+    (brandClick)="goHome()"
+    (toggleTheme)="theme.toggle()"
+    (openScanner)="cart.openScanner()"
+    (openCart)="cart.openDrawer()"
+  />
+
+  <!-- Main Workspace -->
+  <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 sm:px-6 sm:py-8 md:pb-12">
+    <router-outlet />
+  </main>
+
+  <footer class="border-t border-slate-200/90 bg-white py-4 text-center text-xs text-slate-600 transition-colors dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+    {{ i18n.t('app.footer') }}
+  </footer>
+
+  <!-- Slide-Over Prescription Cart Drawer + Mobile Sticky Bottom Bar -->
+  <app-prescription-drawer />
+
+  <!-- AI Prescription Scanner Modal -->
+  <app-prescription-scanner
+    [isOpen]="cart.isScannerOpen()"
+    (close)="cart.closeScanner()"
+    (addDrugs)="onScannedDrugsAdded($event)"
+  />
+
+  <!-- Toast Notifications -->
+  <app-toast-stack />
+</div>
