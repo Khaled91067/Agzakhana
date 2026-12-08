@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="Agzakhana.Api/Agzakhana.Api.csproj" />
+  <Project Path="Agzakhana.Application/Agzakhana.Application.csproj" />
+  <Project Path="Agzakhana.Core/Agzakhana.Core.csproj" />
+  <Project Path="Agzakhana.Infrastructure/Agzakhana.Infrastructure.csproj" />
+  <Project Path="Agzakhana.Tests/Agzakhana.Tests.csproj" />
+</Solution>

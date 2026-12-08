@@ -1,0 +1,60 @@
+# Auto-detect text files and normalize line endings
+* text=auto
+
+# .NET & C# source / project files
+*.cs text eol=lf diff=csharp
+*.csproj text eol=lf
+*.slnx text eol=lf
+*.sln text eol=lf
+*.props text eol=lf
+*.targets text eol=lf
+
+# Angular / TypeScript / Web files
+*.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.scss text eol=lf
+*.svg text eol=lf
+
+# Config, docs, Docker & shell
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.xml text eol=lf
+*.sh text eol=lf
+Dockerfile text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+.editorconfig text eol=lf
+.prettierrc text eol=lf
+
+# Windows scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.pdf binary
+*.zip binary
+*.dll binary
+*.exe binary
+*.pdb binary
+
+# Suppress noisy diffs / mark generated files in Git & GitHub
+backend/egyptian-drugs.json -diff linguist-generated=true
+**/package-lock.json -diff linguist-generated=true
+**/Migrations/*.cs linguist-generated=true
