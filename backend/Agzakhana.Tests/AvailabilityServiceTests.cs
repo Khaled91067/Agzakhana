@@ -4,7 +4,7 @@ using Agzakhana.Application.Interfaces;
 using Agzakhana.Application.Options;
 using Agzakhana.Application.Services;
 using Agzakhana.Core.Entities;
-using Microsoft.Extensions.Caching.Memory;
+using Agzakhana.Infrastructure.Caching;
 using Microsoft.Extensions.Options;
 
 namespace Agzakhana.Tests;
@@ -33,8 +33,8 @@ public class AvailabilityServiceTests
         var drug = new Drug { Id = 1, CommercialNameEn = "PANADOL 500 MG", CommercialNameAr = "بانادول" };
         var pharmacies = new List<Pharmacy>
         {
-            new() { Id = 1, Name = "Seif Pharmacies", ScraperKey = "seif", DeliveryFeeEgp = 25m, IsActive = true },
-            new() { Id = 4, Name = "Vezeeta Pharmacy", ScraperKey = "vezeeta", DeliveryFeeEgp = 25m, IsActive = true }
+            new() { Id = 1, Name = "Seif Pharmacies", ScraperKey = "seif", IsOnlineOnly = false, IsActive = true },
+            new() { Id = 4, Name = "Vezeeta Pharmacy", ScraperKey = "vezeeta", IsOnlineOnly = true, IsActive = true }
         };
 
         // Pre-seed a fresh cached stock row for Vezeeta that MUST be filtered out when disabled
@@ -58,14 +58,14 @@ public class AvailabilityServiceTests
             new ScrapedStockResult("vezeeta", true, 10m, "https://www.vezeeta.com/panadol", true)));
 
         var options = Options.Create(new ScrapingOptions { DisabledScrapers = ["vezeeta"] });
-        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var cache = new BoundedMemoryCache(1024);
 
         var sut = new AvailabilityService(
             new FakeDrugRepository(drug),
             new FakeAvailabilityRepository(pharmacies, cachedStocks),
             [seifScraper, vezeetaScraper],
             scrapingOptions: options,
-            memoryCache: cache);
+            boundedCache: cache);
 
         var result = await sut.GetDrugAvailabilityAsync(1);
 
@@ -83,7 +83,7 @@ public class AvailabilityServiceTests
         var drug = new Drug { Id = 42, CommercialNameEn = "CONCOR 5 MG", CommercialNameAr = "كونكور" };
         var pharmacies = new List<Pharmacy>
         {
-            new() { Id = 1, Name = "Seif Pharmacies", ScraperKey = "seif", DeliveryFeeEgp = 25m, IsActive = true }
+            new() { Id = 1, Name = "Seif Pharmacies", ScraperKey = "seif", IsOnlineOnly = false, IsActive = true }
         };
 
         var scraperEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -98,21 +98,21 @@ public class AvailabilityServiceTests
 
         var availRepo = new FakeAvailabilityRepository(pharmacies, []);
         var coalescer = new AvailabilityRequestCoalescer();
-        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var cache = new BoundedMemoryCache(1024);
 
         var sut1 = new AvailabilityService(
             new FakeDrugRepository(drug),
             availRepo,
             [seifScraper],
-            memoryCache: cache,
-            coalescer: coalescer);
+            coalescer: coalescer,
+            boundedCache: cache);
 
         var sut2 = new AvailabilityService(
             new FakeDrugRepository(drug),
             availRepo,
             [seifScraper],
-            memoryCache: cache,
-            coalescer: coalescer);
+            coalescer: coalescer,
+            boundedCache: cache);
 
         var task1 = sut1.GetDrugAvailabilityAsync(42);
         await scraperEntered.Task;
@@ -139,18 +139,18 @@ public class AvailabilityServiceTests
         var drug2 = new Drug { Id = 2, CommercialNameEn = "BRUFEN", CommercialNameAr = "بروفين" };
         var pharmacies = new List<Pharmacy>
         {
-            new() { Id = 1, Name = "Seif Pharmacies", ScraperKey = "seif", DeliveryFeeEgp = 25m, IsActive = true }
+            new() { Id = 1, Name = "Seif Pharmacies", ScraperKey = "seif", IsOnlineOnly = false, IsActive = true }
         };
 
         var failingScraper = new StubScraper("seif", _ => Task.FromResult(
             new ScrapedStockResult("seif", false, null, null, IsSuccess: false, ErrorMessage: errorMessage)));
 
-        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var cache = new BoundedMemoryCache(1024);
         var sut = new AvailabilityService(
             new FakeDrugRepository(drug1, drug2),
             new FakeAvailabilityRepository(pharmacies, []),
             [failingScraper],
-            memoryCache: cache);
+            boundedCache: cache);
 
         var first = await sut.GetDrugAvailabilityAsync(1);
         var second = await sut.GetDrugAvailabilityAsync(2);
@@ -160,6 +160,62 @@ public class AvailabilityServiceTests
         Assert.Equal(1, failingScraper.CallCount);
         Assert.Equal("ScrapeFailed", second.Pharmacies[0].StatusNote);
         Assert.Contains("Temporarily skipped", second.Pharmacies[0].ErrorDetails);
+    }
+
+    [Fact]
+    public async Task GetDrugAvailabilityAsync_EnrichesDistancesAndPickupOnlyWithoutMutatingCoalescedCache()
+    {
+        var drug = new Drug { Id = 7, CommercialNameEn = "PANADOL", CommercialNameAr = "بانادول" };
+        var pharmacies = new List<Pharmacy>
+        {
+            new() { Id = 1, Name = "Seif Pharmacies", ScraperKey = "seif", IsOnlineOnly = false, IsActive = true },
+            new() { Id = 2, Name = "Chefaa", ScraperKey = "chefaa", IsOnlineOnly = true, IsActive = true },
+            new() { Id = 3, Name = "Al Fouad Pharmacies", ScraperKey = "alfouad", IsOnlineOnly = false, IsActive = true }
+        };
+
+        var cachedStocks = new List<PharmacyDrugStock>
+        {
+            new() { Id = 1, DrugId = 7, PharmacyId = 1, IsAvailable = true, LivePriceEgp = 50m, LastCheckedAt = DateTime.UtcNow },
+            new() { Id = 2, DrugId = 7, PharmacyId = 2, IsAvailable = true, LivePriceEgp = 50m, LastCheckedAt = DateTime.UtcNow },
+            new() { Id = 3, DrugId = 7, PharmacyId = 3, IsAvailable = true, LivePriceEgp = 50m, LastCheckedAt = DateTime.UtcNow }
+        };
+
+        var locator = new StubBranchLocator(new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["seif"] = 3.2,
+            ["alfouad"] = 0.8
+        });
+
+        var sut = new AvailabilityService(
+            new FakeDrugRepository(drug),
+            new FakeAvailabilityRepository(pharmacies, cachedStocks),
+            [],
+            branchLocator: locator);
+
+        var nearbyOnly = await sut.GetDrugAvailabilityAsync(7, forceRefresh: false, lat: 30.0444, lng: 31.2357, pickupOnly: true);
+        var defaultAll = await sut.GetDrugAvailabilityAsync(7, forceRefresh: false);
+
+        Assert.NotNull(nearbyOnly);
+        Assert.Equal(2, nearbyOnly.Pharmacies.Count);
+        Assert.DoesNotContain(nearbyOnly.Pharmacies, p => p.IsOnlineOnly);
+        Assert.Equal("Al Fouad Pharmacies", nearbyOnly.Pharmacies[0].PharmacyName);
+        Assert.Equal(0.8, nearbyOnly.Pharmacies[0].NearestDistanceKm);
+
+        Assert.NotNull(defaultAll);
+        Assert.Equal(3, defaultAll.Pharmacies.Count);
+        Assert.All(defaultAll.Pharmacies, p => Assert.Null(p.NearestDistanceKm));
+    }
+
+    private sealed class StubBranchLocator : IPharmacyBranchLocator
+    {
+        private readonly IReadOnlyDictionary<string, double> _distances;
+
+        public StubBranchLocator(IReadOnlyDictionary<string, double> distances) => _distances = distances;
+
+        public Task<IReadOnlyDictionary<string, double>> GetNearestBranchDistancesAsync(
+            double latitude,
+            double longitude,
+            CancellationToken ct = default) => Task.FromResult(_distances);
     }
 
     private sealed class StubScraper : IPharmacyScraper
@@ -193,6 +249,11 @@ public class AvailabilityServiceTests
         public Task<Drug?> GetByIdWithIngredientsAsync(int id, CancellationToken ct = default) =>
             Task.FromResult(_drugs.TryGetValue(id, out var drug) ? drug : null);
 
+        public Task<DrugAvailabilityTargetDto?> GetAvailabilityTargetByIdAsync(int id, CancellationToken ct = default) =>
+            Task.FromResult(_drugs.TryGetValue(id, out var d)
+                ? new DrugAvailabilityTargetDto(d.Id, d.CommercialNameEn, d.CommercialNameAr, d.Concentration, d.ReferencePriceEgp, d.ImageUrl)
+                : null);
+
         public Task<(List<Drug> Items, int TotalCount)> SearchAsync(string query, int page, int pageSize, CancellationToken ct = default) =>
             Task.FromResult((new List<Drug>(), 0));
 
@@ -200,9 +261,6 @@ public class AvailabilityServiceTests
             Task.FromResult((new List<GroupedDrugCardDto>(), 0));
 
         public Task<List<GroupedDrugCardDto>> GetGroupedBrandsByDrugIdsAsync(IReadOnlyList<int> orderedDrugIds, CancellationToken ct = default) =>
-            Task.FromResult(new List<GroupedDrugCardDto>());
-
-        public Task<List<GroupedDrugCardDto>> GetPopularBrandsAsync(IReadOnlyList<string> brandSlugs, CancellationToken ct = default) =>
             Task.FromResult(new List<GroupedDrugCardDto>());
 
         public Task<List<DrugVariantDto>> GetSiblingVariantsAsync(int brandId, CancellationToken ct = default) =>
@@ -258,9 +316,6 @@ public class AvailabilityServiceTests
             Interlocked.Increment(ref _upsertCount);
             return Task.CompletedTask;
         }
-
-        public Task UpdateDrugImageUrlIfEmptyAsync(int drugId, string imageUrl, CancellationToken ct = default) =>
-            Task.CompletedTask;
 
         public Task UpdateDrugPriceAsync(int drugId, decimal livePriceEgp, CancellationToken ct = default) =>
             Task.CompletedTask;
