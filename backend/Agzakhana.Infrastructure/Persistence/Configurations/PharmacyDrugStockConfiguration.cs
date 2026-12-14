@@ -17,7 +17,8 @@ public class PharmacyDrugStockConfiguration : IEntityTypeConfiguration<PharmacyD
             .HasMaxLength(500);
 
         builder.HasIndex(s => new { s.DrugId, s.PharmacyId })
-            .IsUnique();
+            .IsUnique()
+            .IncludeProperties(s => s.IsAvailable);
 
         builder.HasOne(s => s.Drug)
             .WithMany(d => d.PharmacyStocks)

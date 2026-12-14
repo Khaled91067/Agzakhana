@@ -14,6 +14,8 @@ public class AppDbContext : DbContext
     public DbSet<Category> Categories => Set<Category>();
     public DbSet<ActiveIngredient> ActiveIngredients => Set<ActiveIngredient>();
     public DbSet<DrugIngredient> DrugIngredients => Set<DrugIngredient>();
+    public DbSet<Symptom> Symptoms => Set<Symptom>();
+    public DbSet<ActiveIngredientSideEffect> ActiveIngredientSideEffects => Set<ActiveIngredientSideEffect>();
     public DbSet<Pharmacy> Pharmacies => Set<Pharmacy>();
     public DbSet<PharmacyDrugStock> PharmacyDrugStocks => Set<PharmacyDrugStock>();
 

@@ -59,6 +59,7 @@ public class DrugConfiguration : IEntityTypeConfiguration<Drug>
         builder.HasIndex(d => d.CommercialNameAr);
         builder.HasIndex(d => d.CategoryId);
         builder.HasIndex(d => d.BrandId);
-        builder.HasIndex(d => new { d.NormalizedIngredientsKey, d.Concentration, d.Route });
+        builder.HasIndex(d => new { d.NormalizedIngredientsKey, d.Route, d.Concentration })
+            .IncludeProperties(d => new { d.BrandId, d.ReferencePriceEgp, d.HasActiveIngredients });
     }
 }

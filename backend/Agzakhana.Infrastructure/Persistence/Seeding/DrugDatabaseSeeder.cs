@@ -38,7 +38,7 @@ public class DrugDatabaseSeeder
                     Name = "Seif Pharmacies",
                     ScraperKey = "seif",
                     BaseUrl = "https://seif-online.com",
-                    DeliveryFeeEgp = 25m,
+                    IsOnlineOnly = false,
                     IsActive = true
                 },
                 new()
@@ -46,7 +46,7 @@ public class DrugDatabaseSeeder
                     Name = "Chefaa",
                     ScraperKey = "chefaa",
                     BaseUrl = "https://chefaa.com",
-                    DeliveryFeeEgp = 30m,
+                    IsOnlineOnly = true,
                     IsActive = true
                 },
                 new()
@@ -54,7 +54,7 @@ public class DrugDatabaseSeeder
                     Name = "Al Fouad Pharmacies",
                     ScraperKey = "alfouad",
                     BaseUrl = "https://alfouadpharmacies.com",
-                    DeliveryFeeEgp = 20m,
+                    IsOnlineOnly = false,
                     IsActive = true
                 },
                 new()
@@ -62,7 +62,7 @@ public class DrugDatabaseSeeder
                     Name = "Vezeeta Pharmacy",
                     ScraperKey = "vezeeta",
                     BaseUrl = "https://www.vezeeta.com/en-eg/pharmacy",
-                    DeliveryFeeEgp = 25m,
+                    IsOnlineOnly = true,
                     IsActive = true
                 },
                 new()
@@ -70,7 +70,7 @@ public class DrugDatabaseSeeder
                     Name = "Tay Pharmacies",
                     ScraperKey = "tay",
                     BaseUrl = "https://taypharmacies.com",
-                    DeliveryFeeEgp = 25m,
+                    IsOnlineOnly = false,
                     IsActive = true
                 },
                 new()
@@ -78,7 +78,7 @@ public class DrugDatabaseSeeder
                     Name = "Al Masry Pharmacy",
                     ScraperKey = "almasry",
                     BaseUrl = "https://almasrypharmacy.com",
-                    DeliveryFeeEgp = 25m,
+                    IsOnlineOnly = false,
                     IsActive = true
                 },
                 new()
@@ -86,7 +86,7 @@ public class DrugDatabaseSeeder
                     Name = "Delmar & Attalla",
                     ScraperKey = "delmar",
                     BaseUrl = "https://www.delmar-attalla.com",
-                    DeliveryFeeEgp = 25m,
+                    IsOnlineOnly = false,
                     IsActive = true
                 }
             };
@@ -118,7 +118,7 @@ public class DrugDatabaseSeeder
             legacyMisr.Name = "Seif Pharmacies";
             legacyMisr.ScraperKey = "seif";
             legacyMisr.BaseUrl = "https://seif-online.com";
-            legacyMisr.DeliveryFeeEgp = 25m;
+            legacyMisr.IsOnlineOnly = false;
             legacyMisr.IsActive = true;
 
             await _dbContext.SaveChangesAsync(cancellationToken);
@@ -133,7 +133,19 @@ public class DrugDatabaseSeeder
             _logger.LogInformation("Pharmacies already seeded.");
         }
 
-        // Idempotently ensure newer pharmacies exist in existing databases
+        // Idempotently ensure newer pharmacies exist and IsOnlineOnly flags match policy in existing databases
+        var onlineOnlyKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "chefaa", "vezeeta" };
+        var updatedExisting = false;
+        foreach (var existing in existingPharmacies)
+        {
+            var expectedOnlineOnly = onlineOnlyKeys.Contains(existing.ScraperKey);
+            if (existing.IsOnlineOnly != expectedOnlineOnly)
+            {
+                existing.IsOnlineOnly = expectedOnlineOnly;
+                updatedExisting = true;
+            }
+        }
+
         var requiredPharmacies = new[]
         {
             new Pharmacy
@@ -141,7 +153,7 @@ public class DrugDatabaseSeeder
                 Name = "Vezeeta Pharmacy",
                 ScraperKey = "vezeeta",
                 BaseUrl = "https://www.vezeeta.com/en-eg/pharmacy",
-                DeliveryFeeEgp = 25m,
+                IsOnlineOnly = true,
                 IsActive = true
             },
             new Pharmacy
@@ -149,7 +161,7 @@ public class DrugDatabaseSeeder
                 Name = "Tay Pharmacies",
                 ScraperKey = "tay",
                 BaseUrl = "https://taypharmacies.com",
-                DeliveryFeeEgp = 25m,
+                IsOnlineOnly = false,
                 IsActive = true
             },
             new Pharmacy
@@ -157,7 +169,7 @@ public class DrugDatabaseSeeder
                 Name = "Al Masry Pharmacy",
                 ScraperKey = "almasry",
                 BaseUrl = "https://almasrypharmacy.com",
-                DeliveryFeeEgp = 25m,
+                IsOnlineOnly = false,
                 IsActive = true
             },
             new Pharmacy
@@ -165,7 +177,7 @@ public class DrugDatabaseSeeder
                 Name = "Delmar & Attalla",
                 ScraperKey = "delmar",
                 BaseUrl = "https://www.delmar-attalla.com",
-                DeliveryFeeEgp = 25m,
+                IsOnlineOnly = false,
                 IsActive = true
             }
         };
@@ -181,7 +193,7 @@ public class DrugDatabaseSeeder
             }
         }
 
-        if (addedAny)
+        if (addedAny || updatedExisting)
         {
             await _dbContext.SaveChangesAsync(cancellationToken);
             _dbContext.ChangeTracker.Clear();

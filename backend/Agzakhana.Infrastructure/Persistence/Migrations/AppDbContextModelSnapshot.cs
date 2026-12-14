@@ -35,12 +35,37 @@ namespace Agzakhana.Infrastructure.Persistence.Migrations
                         .HasMaxLength(250)
                         .HasColumnType("nvarchar(250)");
 
+                    b.Property<DateTime?>("SideEffectsMappedAtUtc")
+                        .HasColumnType("datetime2");
+
                     b.HasKey("Id");
 
                     b.HasIndex("Name")
                         .IsUnique();
 
+                    b.HasIndex("SideEffectsMappedAtUtc");
+
                     b.ToTable("ActiveIngredients");
+                });
+
+            modelBuilder.Entity("Agzakhana.Core.Entities.ActiveIngredientSideEffect", b =>
+                {
+                    b.Property<int>("ActiveIngredientId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("SymptomId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Severity")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)");
+
+                    b.HasKey("ActiveIngredientId", "SymptomId");
+
+                    b.HasIndex("SymptomId");
+
+                    b.ToTable("ActiveIngredientSideEffects");
                 });
 
             modelBuilder.Entity("Agzakhana.Core.Entities.Category", b =>
@@ -265,7 +290,9 @@ namespace Agzakhana.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("CommercialNameEn");
 
-                    b.HasIndex("NormalizedIngredientsKey", "Concentration", "Route");
+                    b.HasIndex("NormalizedIngredientsKey", "Route", "Concentration");
+
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("NormalizedIngredientsKey", "Route", "Concentration"), new[] { "BrandId", "ReferencePriceEgp", "HasActiveIngredients" });
 
                     b.ToTable("Drugs");
                 });
@@ -333,14 +360,15 @@ namespace Agzakhana.Infrastructure.Persistence.Migrations
                         .HasMaxLength(300)
                         .HasColumnType("nvarchar(300)");
 
-                    b.Property<decimal>("DeliveryFeeEgp")
-                        .HasPrecision(18, 2)
-                        .HasColumnType("decimal(18,2)");
-
                     b.Property<bool>("IsActive")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("bit")
                         .HasDefaultValue(true);
+
+                    b.Property<bool>("IsOnlineOnly")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(false);
 
                     b.Property<string>("Name")
                         .IsRequired()
@@ -395,7 +423,85 @@ namespace Agzakhana.Infrastructure.Persistence.Migrations
                     b.HasIndex("DrugId", "PharmacyId")
                         .IsUnique();
 
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("DrugId", "PharmacyId"), new[] { "IsAvailable" });
+
                     b.ToTable("PharmacyDrugStocks");
+                });
+
+            modelBuilder.Entity("Agzakhana.Core.Entities.Symptom", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("BodySystem")
+                        .IsRequired()
+                        .HasMaxLength(60)
+                        .HasColumnType("nvarchar(60)");
+
+                    b.Property<string>("Code")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("nvarchar(80)");
+
+                    b.Property<bool>("IsCriticalRedFlag")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(false);
+
+                    b.Property<string>("NameAr")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("nvarchar(150)");
+
+                    b.Property<string>("NameEn")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("nvarchar(150)");
+
+                    b.Property<string>("SynonymsAr")
+                        .HasMaxLength(600)
+                        .HasColumnType("nvarchar(600)");
+
+                    b.Property<string>("SynonymsEn")
+                        .HasMaxLength(600)
+                        .HasColumnType("nvarchar(600)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BodySystem");
+
+                    b.HasIndex("Code")
+                        .IsUnique();
+
+                    b.HasIndex("IsCriticalRedFlag");
+
+                    b.HasIndex("NameAr");
+
+                    b.HasIndex("NameEn");
+
+                    b.ToTable("Symptoms");
+                });
+
+            modelBuilder.Entity("Agzakhana.Core.Entities.ActiveIngredientSideEffect", b =>
+                {
+                    b.HasOne("Agzakhana.Core.Entities.ActiveIngredient", "ActiveIngredient")
+                        .WithMany("SideEffects")
+                        .HasForeignKey("ActiveIngredientId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Agzakhana.Core.Entities.Symptom", "Symptom")
+                        .WithMany("ActiveIngredientSideEffects")
+                        .HasForeignKey("SymptomId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("ActiveIngredient");
+
+                    b.Navigation("Symptom");
                 });
 
             modelBuilder.Entity("Agzakhana.Core.Entities.Drug", b =>
@@ -466,6 +572,8 @@ namespace Agzakhana.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("Agzakhana.Core.Entities.ActiveIngredient", b =>
                 {
                     b.Navigation("DrugIngredients");
+
+                    b.Navigation("SideEffects");
                 });
 
             modelBuilder.Entity("Agzakhana.Core.Entities.Category", b =>
@@ -488,6 +596,11 @@ namespace Agzakhana.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("Agzakhana.Core.Entities.Pharmacy", b =>
                 {
                     b.Navigation("DrugStocks");
+                });
+
+            modelBuilder.Entity("Agzakhana.Core.Entities.Symptom", b =>
+                {
+                    b.Navigation("ActiveIngredientSideEffects");
                 });
 #pragma warning restore 612, 618
         }
