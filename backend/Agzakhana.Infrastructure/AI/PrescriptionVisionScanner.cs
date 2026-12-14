@@ -1,13 +1,15 @@
 using System.Net;
 using System.Text.Json;
+using Agzakhana.Application.Clinical;
 using Agzakhana.Application.DTOs.AI;
 using Agzakhana.Application.DTOs.Drugs;
 using Agzakhana.Application.Interfaces;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Agzakhana.Infrastructure.AI;
 
-internal sealed class PrescriptionVisionScanner
+public sealed class PrescriptionVisionScanner : IPrescriptionScanner
 {
     private const string FallbackSystemPrompt =
         "You are an expert Egyptian clinical pharmacist reading handwritten or printed Egyptian medical prescriptions (English brand names + Arabic dosage instructions). " +
@@ -17,40 +19,69 @@ internal sealed class PrescriptionVisionScanner
     private const string ScanDisclaimer =
         "AI-extracted prescription items are for convenience only and must be verified by a licensed pharmacist or physician before dispensing.";
 
+    private const int VisionMaxThinkingBudget = 512;
+    private const int VisionMaxOutputTokens = 1024;
+
     private static readonly Lazy<string> CachedRxSystemPrompt = new(
         () => GeminiApiClient.LoadPromptFile("EgyptianRxScanner.md", FallbackSystemPrompt));
 
     private readonly GeminiApiClient _geminiClient;
     private readonly IDrugService _drugService;
     private readonly ILogger<PrescriptionVisionScanner> _logger;
+    private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly IDrugImageHydrationService? _imageHydrationService;
 
     public PrescriptionVisionScanner(
         GeminiApiClient geminiClient,
         IDrugService drugService,
-        ILogger<PrescriptionVisionScanner> logger)
+        ILogger<PrescriptionVisionScanner> logger,
+        IServiceScopeFactory? scopeFactory = null,
+        IDrugImageHydrationService? imageHydrationService = null)
     {
         _geminiClient = geminiClient;
         _drugService = drugService;
         _logger = logger;
+        _scopeFactory = scopeFactory;
+        _imageHydrationService = imageHydrationService;
     }
 
-    public async Task<PrescriptionScanResponseDto> ScanAsync(
+    public async Task<PrescriptionScanResponseDto> ScanPrescriptionImageAsync(
         Stream imageStream,
         string mimeType,
         CancellationToken ct = default)
     {
         _geminiClient.EnsureApiKeyConfigured();
 
-        using var memoryStream = new MemoryStream();
+        var initialCapacity = imageStream.CanSeek && imageStream.Length is > 0 and <= int.MaxValue
+            ? (int)imageStream.Length
+            : 0;
+        using var memoryStream = new MemoryStream(initialCapacity);
         await imageStream.CopyToAsync(memoryStream, ct);
-        var base64Image = Convert.ToBase64String(memoryStream.ToArray());
+        var base64Image = memoryStream.TryGetBuffer(out var bufferSegment)
+            ? Convert.ToBase64String(bufferSegment.AsSpan())
+            : Convert.ToBase64String(memoryStream.ToArray());
+
+        var configuredBudget = _geminiClient.Options.ThinkingBudget;
+        var visionThinkingBudget = configuredBudget > 0 ? Math.Min(configuredBudget, VisionMaxThinkingBudget) : 0;
+
+        Task<string> CallVisionModelAsync(string model, CancellationToken token) =>
+            _geminiClient.GenerateJsonWithCapabilityFallbackAsync(
+                (useThinking, useSchema) => BuildPrescriptionScanPayload(
+                    base64Image,
+                    mimeType,
+                    thinkingBudget: useThinking ? visionThinkingBudget : 0,
+                    includeSchema: useSchema),
+                model,
+                "prescription scan",
+                allowThinkingFallback: visionThinkingBudget > 0,
+                ct: token);
 
         var fallbackModel = _geminiClient.FallbackModel;
         var (primaryResult, usedModel) = await _geminiClient.ExecuteWithModelFallbackAsync(
             _geminiClient.GetOrderedModels(),
             async (model, token) =>
             {
-                var json = await SendScanWithGracefulFallbackAsync(base64Image, mimeType, model, token);
+                var json = await CallVisionModelAsync(model, token);
                 return ParseScanResponse(json);
             },
             "Prescription scan",
@@ -59,9 +90,10 @@ internal sealed class PrescriptionVisionScanner
         var finalItems = primaryResult.Items;
         var finalNotes = primaryResult.Notes;
 
+        var lowCount = primaryResult.Items.Count(i => i.Confidence.Equals("low", StringComparison.OrdinalIgnoreCase));
         var needsProFallback = !string.Equals(usedModel, fallbackModel, StringComparison.OrdinalIgnoreCase) &&
-            (primaryResult.Items.Count == 0 ||
-             primaryResult.Items.Any(i => i.Confidence.Equals("low", StringComparison.OrdinalIgnoreCase)));
+            primaryResult.Items.Count > 0 &&
+            lowCount * 2 >= primaryResult.Items.Count;
 
         if (needsProFallback)
         {
@@ -73,7 +105,7 @@ internal sealed class PrescriptionVisionScanner
 
             try
             {
-                var proJson = await SendScanWithGracefulFallbackAsync(base64Image, mimeType, fallbackModel, ct);
+                var proJson = await CallVisionModelAsync(fallbackModel, ct);
                 var proResult = ParseScanResponse(proJson);
                 (finalItems, finalNotes) = SelectBetterScanResult(primaryResult, proResult);
             }
@@ -87,10 +119,83 @@ internal sealed class PrescriptionVisionScanner
             }
         }
 
-        var enrichedItems = new List<ExtractedPrescriptionItemDto>(finalItems.Count);
-        foreach (var item in finalItems)
+        List<DrugSearchItemDto>[] matchedPerItem;
+        if (_scopeFactory is not null && finalItems.Count > 1)
         {
-            var matched = await FindCatalogMatchesAsync(item, ct);
+            var matchTasks = finalItems.Select(async item =>
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var scopedDrugService = scope.ServiceProvider.GetRequiredService<IDrugService>();
+                return await PrescriptionCandidateRanker.FindCatalogMatchesAsync(
+                    item.ExtractedName,
+                    item.Concentration,
+                    item.DosageForm,
+                    item.Confidence,
+                    item.AlternativeGuesses,
+                    scopedDrugService,
+                    ct);
+            });
+            matchedPerItem = await Task.WhenAll(matchTasks);
+        }
+        else
+        {
+            matchedPerItem = new List<DrugSearchItemDto>[finalItems.Count];
+            for (var i = 0; i < finalItems.Count; i++)
+            {
+                var item = finalItems[i];
+                matchedPerItem[i] = await PrescriptionCandidateRanker.FindCatalogMatchesAsync(
+                    item.ExtractedName,
+                    item.Concentration,
+                    item.DosageForm,
+                    item.Confidence,
+                    item.AlternativeGuesses,
+                    _drugService,
+                    ct);
+            }
+        }
+
+        // Hydrate images once across only the final selected top-3 ranked matches
+        if (_imageHydrationService is not null)
+        {
+            var uniqueMatches = matchedPerItem
+                .SelectMany(list => list)
+                .GroupBy(d => d.Id)
+                .Select(g => g.First())
+                .ToList();
+
+            if (uniqueMatches.Count > 0)
+            {
+                try
+                {
+                    await _imageHydrationService.HydrateMissingImagesAsync(uniqueMatches, ct);
+                    var hydratedById = uniqueMatches.ToDictionary(d => d.Id, d => d.ImageUrl);
+                    for (var i = 0; i < matchedPerItem.Length; i++)
+                    {
+                        var list = matchedPerItem[i];
+                        for (var j = 0; j < list.Count; j++)
+                        {
+                            if (hydratedById.TryGetValue(list[j].Id, out var img) && !string.IsNullOrWhiteSpace(img))
+                            {
+                                list[j] = list[j] with { ImageUrl = img };
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Image hydration is best-effort
+                }
+            }
+        }
+
+        var enrichedItems = new List<ExtractedPrescriptionItemDto>(finalItems.Count);
+        for (var i = 0; i < finalItems.Count; i++)
+        {
+            var item = finalItems[i];
             var combinedDosage = CombineDosageLabel(item.Concentration, item.DosageForm);
 
             enrichedItems.Add(new ExtractedPrescriptionItemDto(
@@ -99,52 +204,13 @@ internal sealed class PrescriptionVisionScanner
                 Dosage: combinedDosage,
                 Frequency: item.Frequency,
                 Confidence: item.Confidence,
-                MatchedDrugs: matched));
+                MatchedDrugs: matchedPerItem[i]));
         }
 
         return new PrescriptionScanResponseDto(
             Items: enrichedItems,
             Notes: finalNotes,
             Disclaimer: ScanDisclaimer);
-    }
-
-    private async Task<string> SendScanWithGracefulFallbackAsync(
-        string base64Image,
-        string mimeType,
-        string model,
-        CancellationToken ct)
-    {
-        var thinkingBudget = _geminiClient.Options.ThinkingBudget;
-        var payload = BuildPrescriptionScanPayload(base64Image, mimeType, thinkingBudget, includeSchema: true);
-
-        try
-        {
-            return await _geminiClient.GenerateContentAsync(payload, modelOverride: model, ct: ct);
-        }
-        catch (GeminiApiException ex) when (ex.StatusCode == HttpStatusCode.BadRequest && thinkingBudget > 0)
-        {
-            _logger.LogWarning(
-                "Model '{Model}' rejected scan payload with HTTP 400 (thinkingBudget={Budget}); retrying without thinkingConfig. Details: {Body}",
-                model,
-                thinkingBudget,
-                ex.ResponseBody);
-
-            var withoutThinking = BuildPrescriptionScanPayload(base64Image, mimeType, thinkingBudget: 0, includeSchema: true);
-            try
-            {
-                return await _geminiClient.GenerateContentAsync(withoutThinking, modelOverride: model, ct: ct);
-            }
-            catch (GeminiApiException ex2) when (ex2.StatusCode == HttpStatusCode.BadRequest)
-            {
-                _logger.LogWarning(
-                    "Model '{Model}' also rejected responseSchema with HTTP 400; retrying with plain JSON mode. Details: {Body}",
-                    model,
-                    ex2.ResponseBody);
-
-                var withoutSchema = BuildPrescriptionScanPayload(base64Image, mimeType, thinkingBudget: 0, includeSchema: false);
-                return await _geminiClient.GenerateContentAsync(withoutSchema, modelOverride: model, ct: ct);
-            }
-        }
     }
 
     private static object BuildPrescriptionScanPayload(
@@ -157,6 +223,7 @@ internal sealed class PrescriptionVisionScanner
         {
             ["temperature"] = 0.1,
             ["topP"] = 0.8,
+            ["maxOutputTokens"] = VisionMaxOutputTokens,
             ["responseMimeType"] = "application/json"
         };
 
@@ -272,95 +339,6 @@ internal sealed class PrescriptionVisionScanner
             return $"{concentration!.Trim()} • {dosageForm!.Trim()}";
         }
         return hasConc ? concentration!.Trim() : hasForm ? dosageForm!.Trim() : null;
-    }
-
-    private async Task<List<DrugSearchItemDto>> FindCatalogMatchesAsync(
-        RawExtractedItem item,
-        CancellationToken ct)
-    {
-        var allHits = new List<CandidateSearchHit>();
-        var primaryResults = new List<DrugSearchItemDto>();
-
-        var name = item.ExtractedName.Trim();
-        var conc = item.Concentration?.Trim();
-
-        if (!string.IsNullOrWhiteSpace(conc) && name.Length >= 2)
-        {
-            var withConc = await _drugService.SearchAsync($"{name} {conc}", page: 1, pageSize: 6, ct);
-            for (var i = 0; i < withConc.Items.Count; i++)
-            {
-                primaryResults.Add(withConc.Items[i]);
-                allHits.Add(new CandidateSearchHit(withConc.Items[i], QueryPriority: 0, SearchRank: i));
-            }
-        }
-
-        if (name.Length >= 2 && primaryResults.Count < 3)
-        {
-            var byName = await _drugService.SearchAsync(name, page: 1, pageSize: 6, ct);
-            for (var i = 0; i < byName.Items.Count; i++)
-            {
-                primaryResults.Add(byName.Items[i]);
-                allHits.Add(new CandidateSearchHit(byName.Items[i], QueryPriority: 0, SearchRank: i));
-            }
-        }
-
-        if (primaryResults.Count == 0)
-        {
-            var firstWord = name.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(firstWord) &&
-                firstWord.Length >= 3 &&
-                !string.Equals(firstWord, name, StringComparison.OrdinalIgnoreCase))
-            {
-                var byFirstWord = await _drugService.SearchAsync(firstWord, page: 1, pageSize: 6, ct);
-                for (var i = 0; i < byFirstWord.Items.Count; i++)
-                {
-                    primaryResults.Add(byFirstWord.Items[i]);
-                    allHits.Add(new CandidateSearchHit(byFirstWord.Items[i], QueryPriority: 0, SearchRank: i));
-                }
-            }
-        }
-
-        var hasStrongPrimary = item.Confidence.Equals("high", StringComparison.OrdinalIgnoreCase) &&
-            PrescriptionCandidateRanker.HasStrongMatch(primaryResults, name, conc, item.DosageForm);
-
-        if (!hasStrongPrimary && item.AlternativeGuesses.Count > 0)
-        {
-            var queried = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
-            var guessIndex = 0;
-            foreach (var rawGuess in item.AlternativeGuesses.Take(3))
-            {
-                var guess = rawGuess?.Trim();
-                if (string.IsNullOrWhiteSpace(guess) || guess.Length < 2 || !queried.Add(guess))
-                {
-                    continue;
-                }
-
-                guessIndex++;
-                var guessQuery = string.IsNullOrWhiteSpace(conc) ? guess : $"{guess} {conc}";
-                var guessResults = await _drugService.SearchAsync(guessQuery, page: 1, pageSize: 4, ct);
-                if (guessResults.Items.Count == 0 && !string.IsNullOrWhiteSpace(conc))
-                {
-                    guessResults = await _drugService.SearchAsync(guess, page: 1, pageSize: 4, ct);
-                }
-
-                for (var i = 0; i < guessResults.Items.Count; i++)
-                {
-                    allHits.Add(new CandidateSearchHit(guessResults.Items[i], QueryPriority: guessIndex, SearchRank: i));
-                }
-            }
-        }
-
-        if (allHits.Count == 0)
-        {
-            return new List<DrugSearchItemDto>();
-        }
-
-        return PrescriptionCandidateRanker.RankCandidates(
-            allHits,
-            item.ExtractedName,
-            item.Concentration,
-            item.DosageForm,
-            maxResults: 3);
     }
 
     private (List<RawExtractedItem> Items, string? Notes) ParseScanResponse(string rawJson)
