@@ -1,7 +1,8 @@
+using Agzakhana.Application.Exceptions;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
 
-namespace Agzakhana.ExceptionHandlers;
+namespace Agzakhana.Api.ExceptionHandlers;
 
 public sealed class UpstreamExceptionHandler : IExceptionHandler
 {
@@ -21,12 +22,12 @@ public sealed class UpstreamExceptionHandler : IExceptionHandler
         Exception exception,
         CancellationToken cancellationToken)
     {
-        if (exception is not InvalidOperationException invalidOpEx)
+        if (exception is not UpstreamServiceException upstreamEx)
         {
             return false;
         }
 
-        _logger.LogError(invalidOpEx, "Upstream/AI operation failed for {Path}.", httpContext.Request.Path);
+        _logger.LogError(upstreamEx, "Upstream/AI operation failed for {Path}.", httpContext.Request.Path);
 
         httpContext.Response.StatusCode = StatusCodes.Status502BadGateway;
 
@@ -34,15 +35,15 @@ public sealed class UpstreamExceptionHandler : IExceptionHandler
         {
             Status = StatusCodes.Status502BadGateway,
             Title = "Bad Gateway",
-            Detail = invalidOpEx.Message,
+            Detail = upstreamEx.Message,
             Instance = httpContext.Request.Path
         };
-        problemDetails.Extensions["message"] = invalidOpEx.Message;
+        problemDetails.Extensions["message"] = upstreamEx.Message;
 
         return await _problemDetailsService.TryWriteAsync(new ProblemDetailsContext
         {
             HttpContext = httpContext,
-            Exception = invalidOpEx,
+            Exception = upstreamEx,
             ProblemDetails = problemDetails
         });
     }

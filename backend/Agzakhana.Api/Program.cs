@@ -1,5 +1,5 @@
 using Agzakhana.Application;
-using Agzakhana.ExceptionHandlers;
+using Agzakhana.Api.ExceptionHandlers;
 using Agzakhana.Infrastructure;
 using Agzakhana.Infrastructure.Persistence;
 using Agzakhana.Infrastructure.Persistence.Seeding;
@@ -46,6 +46,7 @@ namespace Agzakhana
                 var logger = services.GetRequiredService<ILogger<Program>>();
                 var dbContext = services.GetRequiredService<AppDbContext>();
                 var seeder = services.GetRequiredService<DrugDatabaseSeeder>();
+                var symptomSeeder = services.GetRequiredService<SymptomDatabaseSeeder>();
 
                 await dbContext.Database.MigrateAsync();
 
@@ -59,6 +60,7 @@ namespace Agzakhana
                 }
 
                 await seeder.SeedAsync(jsonPath);
+                await symptomSeeder.SeedAsync();
             }
 
             // Configure the HTTP request pipeline.

@@ -1,14 +1,15 @@
 using Agzakhana.Application.DTOs.AI;
+using Agzakhana.Application.Validation;
 using Agzakhana.Application.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 
-namespace Agzakhana.Controllers;
+namespace Agzakhana.Api.Controllers;
 
 [ApiController]
 [Route("api/ai")]
 public class PrescriptionAiController : ControllerBase
 {
-    private const long MaxImageBytes = 10 * 1024 * 1024; // 10 MB
+    internal const long MaxImageBytes = 4 * 1024 * 1024; // 4 MB
 
     private static readonly HashSet<string> AllowedMimeTypes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -17,11 +18,18 @@ public class PrescriptionAiController : ControllerBase
         "image/webp"
     };
 
-    private readonly IPrescriptionAiService _prescriptionAiService;
+    private readonly IPrescriptionScanner _prescriptionScanner;
+    private readonly IDrugInteractionChecker _interactionChecker;
+    private readonly ISymptomTriageService _symptomTriageService;
 
-    public PrescriptionAiController(IPrescriptionAiService prescriptionAiService)
+    public PrescriptionAiController(
+        IPrescriptionScanner prescriptionScanner,
+        IDrugInteractionChecker interactionChecker,
+        ISymptomTriageService symptomTriageService)
     {
-        _prescriptionAiService = prescriptionAiService;
+        _prescriptionScanner = prescriptionScanner;
+        _interactionChecker = interactionChecker;
+        _symptomTriageService = symptomTriageService;
     }
 
     [HttpPost("scan-prescription")]
@@ -41,7 +49,7 @@ public class PrescriptionAiController : ControllerBase
 
         if (file.Length > MaxImageBytes)
         {
-            return BadRequest(new { message = "Image file exceeds the maximum allowed size of 10 MB." });
+            return BadRequest(new { message = "Image file exceeds the maximum allowed size of 4 MB." });
         }
 
         if (string.IsNullOrWhiteSpace(file.ContentType) || !AllowedMimeTypes.Contains(file.ContentType))
@@ -49,8 +57,16 @@ public class PrescriptionAiController : ControllerBase
             return BadRequest(new { message = "Unsupported image type. Allowed formats: JPEG, PNG, WebP." });
         }
 
-        await using var stream = file.OpenReadStream();
-        var result = await _prescriptionAiService.ScanPrescriptionImageAsync(stream, file.ContentType, ct);
+        await using var rawStream = file.OpenReadStream();
+        using var buffered = new MemoryStream((int)Math.Min(file.Length, MaxImageBytes));
+        await rawStream.CopyToAsync(buffered, ct);
+        if (!buffered.TryGetBuffer(out var segment) || !ImageSignatureValidator.HasValidSignature(segment.AsSpan(), file.ContentType))
+        {
+            return BadRequest(new { message = "File contents do not match a valid JPEG, PNG, or WebP image." });
+        }
+
+        buffered.Position = 0;
+        var result = await _prescriptionScanner.ScanPrescriptionImageAsync(buffered, file.ContentType, ct);
         return Ok(result);
     }
 
@@ -72,7 +88,28 @@ public class PrescriptionAiController : ControllerBase
             return BadRequest(new { message = "All medication IDs must be positive integers." });
         }
 
-        var result = await _prescriptionAiService.CheckInteractionsAsync(request.DrugIds, ct);
+        var result = await _interactionChecker.CheckInteractionsAsync(request.DrugIds, ct);
+        return Ok(result);
+    }
+
+    [HttpPost("suggest-specialty")]
+    [ProducesResponseType(typeof(SymptomTriageResponseDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status502BadGateway)]
+    public async Task<ActionResult<SymptomTriageResponseDto>> SuggestSpecialty(
+        [FromBody] SymptomTriageRequestDto? request,
+        CancellationToken ct = default)
+    {
+        var validation = SymptomTriageValidator.Validate(request);
+        if (!validation.IsValid)
+        {
+            return Problem(
+                detail: validation.ErrorMessage,
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Validation Error");
+        }
+
+        var result = await _symptomTriageService.SuggestSpecialtyAsync(validation.NormalizedRequest!, ct);
         return Ok(result);
     }
 }
