@@ -1,6 +1,6 @@
 using System.Text.RegularExpressions;
 
-namespace Agzakhana.Application.Services;
+namespace Agzakhana.Application.Helpers;
 
 public static partial class DrugSearchQueryCleaner
 {

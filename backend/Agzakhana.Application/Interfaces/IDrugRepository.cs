@@ -1,3 +1,4 @@
+using Agzakhana.Application.DTOs.Availability;
 using Agzakhana.Application.DTOs.Drugs;
 using Agzakhana.Core.Entities;
 
@@ -21,15 +22,12 @@ public interface IDrugRepository
         IReadOnlyList<int> orderedDrugIds,
         CancellationToken ct = default);
 
-    Task<List<GroupedDrugCardDto>> GetPopularBrandsAsync(
-        IReadOnlyList<string> brandSlugs,
-        CancellationToken ct = default);
-
     Task<List<DrugVariantDto>> GetSiblingVariantsAsync(
         int brandId,
         CancellationToken ct = default);
 
     Task<Drug?> GetByIdWithIngredientsAsync(int id, CancellationToken ct = default);
+    Task<DrugAvailabilityTargetDto?> GetAvailabilityTargetByIdAsync(int id, CancellationToken ct = default);
     Task<List<Drug>> GetByIdsAsync(IReadOnlyCollection<int> ids, CancellationToken ct = default);
 
     Task<(List<GroupedDrugCardDto> Items, int TotalCount)> GetGroupedAlternativesAsync(

@@ -10,6 +10,7 @@ public static class DependencyInjection
     {
         services.AddSingleton<AvailabilityRequestCoalescer>();
         services.AddScoped<IDrugService, DrugService>();
+        services.AddScoped<ISymptomService, SymptomService>();
         services.AddScoped<IAvailabilityService, AvailabilityService>();
         services.AddScoped<IOrderOptimizerService, OrderOptimizerService>();
 

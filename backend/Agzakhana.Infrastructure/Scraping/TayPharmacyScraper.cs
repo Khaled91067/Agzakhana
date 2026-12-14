@@ -77,12 +77,11 @@ public class TayPharmacyScraper : IPharmacyScraper
                 var price = ExtractPriceEgp(item);
                 var imageUrl = ExtractFirstImageUrl(item);
 
-                var hasArabic = name.Any(c => c >= '\u0600' && c <= '\u06FF');
-                var hasLatin = name.Any(c => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+                var (titleEn, titleAr) = ScraperHttpHelper.SplitBilingualTitle(name);
 
                 results.Add(new ScrapedProductCandidate(
-                    TitleEn: hasLatin || !hasArabic ? name : string.Empty,
-                    TitleAr: hasArabic ? name : null,
+                    TitleEn: titleEn,
+                    TitleAr: titleAr,
                     PriceEgp: price,
                     IsAvailable: isInStock && price.HasValue && price.Value > 0,
                     ProductUrl: string.IsNullOrWhiteSpace(permalink) ? BaseUrl : permalink,

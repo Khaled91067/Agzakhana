@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 using Agzakhana.Application.DTOs.AI;
 using Agzakhana.Core.Entities;
 
-namespace Agzakhana.Infrastructure.AI;
+namespace Agzakhana.Application.Clinical;
 
 public static partial class DrugInteractionAnalyzer
 {
@@ -155,7 +155,6 @@ public static partial class DrugInteractionAnalyzer
             var key = BuildPairKey(ai.DrugA, ai.DrugB);
             if (pairIndex.TryGetValue(key, out var existingIdx))
             {
-                // Keep deterministic duplicate warning, but upgrade severity if AI rated it higher
                 var existing = merged[existingIdx];
                 if (SeverityRank(ai.Severity) > SeverityRank(existing.Severity))
                 {

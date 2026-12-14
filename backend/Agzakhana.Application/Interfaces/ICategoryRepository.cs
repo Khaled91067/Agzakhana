@@ -10,4 +10,5 @@ public interface ICategoryRepository
         int page = 1,
         int pageSize = 12,
         CancellationToken ct = default);
+    void InvalidateCache();
 }

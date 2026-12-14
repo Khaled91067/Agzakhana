@@ -69,24 +69,6 @@ public class AvailabilityRepository : IAvailabilityRepository
         await _dbContext.SaveChangesAsync(ct);
     }
 
-    public async Task UpdateDrugImageUrlIfEmptyAsync(int drugId, string imageUrl, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(imageUrl))
-        {
-            return;
-        }
-
-        var boundedUrl = imageUrl.Trim();
-        if (boundedUrl.Length > 500)
-        {
-            boundedUrl = boundedUrl[..500];
-        }
-
-        await _dbContext.Drugs
-            .Where(d => d.Id == drugId && (d.ImageUrl == null || d.ImageUrl == ""))
-            .ExecuteUpdateAsync(s => s.SetProperty(d => d.ImageUrl, boundedUrl), ct);
-    }
-
     public async Task UpdateDrugPriceAsync(int drugId, decimal livePriceEgp, CancellationToken ct = default)
     {
         if (livePriceEgp <= 0)

@@ -7,36 +7,28 @@ namespace Agzakhana.Application.Services;
 
 public class DrugService : IDrugService
 {
-    private static readonly string[] PopularBrandSlugs =
-    [
-        "augmentin",
-        "panadol",
-        "panadol-advance",
-        "panadol-extra",
-        "brufen",
-        "cataflam",
-        "concor",
-        "antinal"
-    ];
-
     private readonly IDrugRepository _drugRepository;
     private readonly IDrugSearchEngine? _drugSearchEngine;
     private readonly IDrugImageHydrationService? _imageHydrationService;
+    private readonly ISymptomRepository? _symptomRepository;
 
     public DrugService(
         IDrugRepository drugRepository,
         IDrugSearchEngine? drugSearchEngine = null,
-        IDrugImageHydrationService? imageHydrationService = null)
+        IDrugImageHydrationService? imageHydrationService = null,
+        ISymptomRepository? symptomRepository = null)
     {
         _drugRepository = drugRepository;
         _drugSearchEngine = drugSearchEngine;
         _imageHydrationService = imageHydrationService;
+        _symptomRepository = symptomRepository;
     }
 
     public async Task<PagedResultDto<DrugSearchItemDto>> SearchAsync(
         string query,
         int page = 1,
         int pageSize = 10,
+        bool hydrateImages = true,
         CancellationToken ct = default)
     {
         var (safePage, safePageSize) = PagedResultDto<DrugSearchItemDto>.Normalize(page, pageSize, defaultPageSize: 10);
@@ -67,10 +59,10 @@ public class DrugService : IDrugService
             (items, totalCount) = await SearchFromSqlAsync(trimmed, safePage, safePageSize, ct);
         }
 
-        // Hydrate images only for the current page's items
-        if (_imageHydrationService is not null && items.Count > 0)
+        // Hydrate images only for the current page's items when requested
+        if (hydrateImages && items.Count > 0)
         {
-            await _imageHydrationService.HydrateMissingImagesAsync(items, ct);
+            await TryHydrateSearchItemsAsync(items, ct);
         }
 
         return PagedResultDto<DrugSearchItemDto>.Create(items, safePage, safePageSize, totalCount);
@@ -92,17 +84,24 @@ public class DrugService : IDrugService
         List<GroupedDrugCardDto> pageCards;
         int totalBrands;
 
-        if (_drugSearchEngine is not null && safePage == 1)
+        if (_drugSearchEngine is not null)
         {
-            // Fetch top 24 ranked hits from Meilisearch so multi-dosage brands group cleanly into up to pageSize brands
-            var meiliResult = await _drugSearchEngine.SearchAsync(trimmed, page: 1, pageSize: 24, ct);
+            // Fetch enough ranked hits from Meilisearch so multi-dosage brands group cleanly across pages
+            // without falling back to SQL LIKE '%q%' scans on Page 2+.
+            var requiredBrands = safePage * safePageSize;
+            var meiliLimit = Math.Clamp(requiredBrands * 3, 24, 240);
+            var meiliResult = await _drugSearchEngine.SearchAsync(trimmed, page: 1, pageSize: meiliLimit, ct);
             if (meiliResult is not null)
             {
                 var orderedIds = meiliResult.Items.Select(i => i.Id).ToList();
                 var grouped = await _drugRepository.GetGroupedBrandsByDrugIdsAsync(orderedIds, ct);
 
-                pageCards = grouped.Take(safePageSize).ToList();
-                totalBrands = grouped.Count >= safePageSize && meiliResult.TotalCount > orderedIds.Count
+                pageCards = grouped
+                    .Skip((safePage - 1) * safePageSize)
+                    .Take(safePageSize)
+                    .ToList();
+
+                totalBrands = grouped.Count >= requiredBrands && meiliResult.TotalCount > orderedIds.Count
                     ? Math.Max(grouped.Count, (int)Math.Ceiling(meiliResult.TotalCount / 2.0))
                     : grouped.Count;
             }
@@ -116,43 +115,9 @@ public class DrugService : IDrugService
             (pageCards, totalBrands) = await _drugRepository.SearchGroupedBrandsAsync(trimmed, safePage, safePageSize, ct);
         }
 
-        if (_imageHydrationService is not null)
-        {
-            await _imageHydrationService.HydrateGroupedCardsAsync(pageCards, ct);
-        }
+        await TryHydrateGroupedCardsAsync(pageCards, ct);
 
         return PagedResultDto<GroupedDrugCardDto>.Create(pageCards, safePage, safePageSize, totalBrands);
-    }
-
-    public async Task<IReadOnlyList<GroupedDrugCardDto>> GetPopularBrandsAsync(CancellationToken ct = default)
-    {
-        var cards = await _drugRepository.GetPopularBrandsAsync(PopularBrandSlugs, ct);
-
-        // Ensure at most one Panadol brand card so we always show the 6 distinct curated brands
-        var selected = new List<GroupedDrugCardDto>(6);
-        var hasPanadol = false;
-        foreach (var card in cards)
-        {
-            if (card.BaseBrandName.StartsWith("PANADOL", StringComparison.OrdinalIgnoreCase))
-            {
-                if (hasPanadol)
-                {
-                    continue;
-                }
-                hasPanadol = true;
-            }
-            selected.Add(card);
-            if (selected.Count == 6)
-            {
-                break;
-            }
-        }
-
-        if (_imageHydrationService is not null)
-        {
-            await _imageHydrationService.HydrateGroupedCardsAsync(selected, ct);
-        }
-        return selected;
     }
 
     private async Task<(List<DrugSearchItemDto> Items, int TotalCount)> SearchFromSqlAsync(
@@ -197,29 +162,15 @@ public class DrugService : IDrugService
             details = details with { SiblingVariants = siblings };
         }
 
-        if (_imageHydrationService is not null && string.IsNullOrWhiteSpace(details.ImageUrl))
+        if (_symptomRepository is not null)
         {
-            var single = new List<DrugSearchItemDto>
+            var (commonSideEffects, seriousSideEffects) =
+                await _symptomRepository.GetSideEffectsByDrugIdAsync(drug.Id, ct);
+            details = details with
             {
-                new(
-                    details.Id,
-                    details.CommercialNameEn,
-                    details.CommercialNameAr,
-                    details.Concentration,
-                    details.Route,
-                    details.Manufacturer,
-                    details.ReferencePriceEgp,
-                    details.ImageUrl,
-                    details.CategorySlug,
-                    details.CategoryNameEn,
-                    details.CategoryNameAr)
+                CommonSideEffects = commonSideEffects,
+                SeriousSideEffects = seriousSideEffects
             };
-
-            await _imageHydrationService.HydrateMissingImagesAsync(single, ct);
-            if (!string.IsNullOrWhiteSpace(single[0].ImageUrl))
-            {
-                details = details with { ImageUrl = single[0].ImageUrl };
-            }
         }
 
         return details;
@@ -231,6 +182,7 @@ public class DrugService : IDrugService
         int pageSize = 12,
         bool cheaperOnly = false,
         bool exactConcentration = false,
+        bool hydrateImages = true,
         CancellationToken ct = default)
     {
         var (safePage, safePageSize) = PagedResultDto<GroupedDrugCardDto>.Normalize(page, pageSize, defaultPageSize: 12);
@@ -274,9 +226,9 @@ public class DrugService : IDrugService
             safePageSize,
             ct);
 
-        if (_imageHydrationService is not null)
+        if (hydrateImages)
         {
-            await _imageHydrationService.HydrateGroupedCardsAsync(cards, ct);
+            await TryHydrateGroupedCardsAsync(cards, ct);
         }
 
         return new DrugAlternativesResponseDto(
@@ -284,6 +236,48 @@ public class DrugService : IDrugService
             matchType,
             note,
             PagedResultDto<GroupedDrugCardDto>.Create(cards, safePage, safePageSize, totalCount));
+    }
+
+    private async Task TryHydrateSearchItemsAsync(IList<DrugSearchItemDto> items, CancellationToken ct)
+    {
+        if (_imageHydrationService is null || items.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _imageHydrationService.HydrateMissingImagesAsync(items, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Image hydration is best-effort and must never fail drug retrieval
+        }
+    }
+
+    private async Task TryHydrateGroupedCardsAsync(IList<GroupedDrugCardDto> cards, CancellationToken ct)
+    {
+        if (_imageHydrationService is null || cards.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _imageHydrationService.HydrateGroupedCardsAsync(cards, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Image hydration is best-effort and must never fail alternatives or search retrieval
+        }
     }
 
     private static DrugDetailsDto MapToDetailsDto(Drug drug)

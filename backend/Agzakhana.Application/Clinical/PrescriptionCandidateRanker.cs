@@ -1,22 +1,108 @@
-using System.Globalization;
-using System.Text.RegularExpressions;
 using Agzakhana.Application.DTOs.Drugs;
+using Agzakhana.Application.Helpers;
+using Agzakhana.Application.Interfaces;
 
-namespace Agzakhana.Infrastructure.AI;
+namespace Agzakhana.Application.Clinical;
 
 public sealed record CandidateSearchHit(
     DrugSearchItemDto Drug,
     int QueryPriority,
     int SearchRank);
 
-public static partial class PrescriptionCandidateRanker
+public static class PrescriptionCandidateRanker
 {
-    [GeneratedRegex(
-        @"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(?:(MG|GM|G|MCG|UG|IU|%)(?![A-Za-z0-9])|(مجم|ملجم|جم|ميكروجرام))",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex StrengthRegex();
+    /// <summary>
+    /// Queries the catalog across primary extracted name, concentration, first-word fallback,
+    /// and OCR alternative guesses, then returns the top ranked matches.
+    /// </summary>
+    public static async Task<List<DrugSearchItemDto>> FindCatalogMatchesAsync(
+        string extractedName,
+        string? concentration,
+        string? dosageForm,
+        string confidence,
+        IReadOnlyList<string> alternativeGuesses,
+        IDrugService drugService,
+        CancellationToken ct = default)
+    {
+        var allHits = new List<CandidateSearchHit>();
+        var primaryResults = new List<DrugSearchItemDto>();
 
-    private readonly record struct NormalizedStrength(decimal Value, string UnitFamily);
+        var name = extractedName.Trim();
+        var conc = concentration?.Trim();
+
+        if (!string.IsNullOrWhiteSpace(conc) && name.Length >= 2)
+        {
+            var withConc = await drugService.SearchAsync($"{name} {conc}", page: 1, pageSize: 6, hydrateImages: false, ct: ct);
+            for (var i = 0; i < withConc.Items.Count; i++)
+            {
+                primaryResults.Add(withConc.Items[i]);
+                allHits.Add(new CandidateSearchHit(withConc.Items[i], QueryPriority: 0, SearchRank: i));
+            }
+        }
+
+        if (name.Length >= 2 && primaryResults.Count < 3)
+        {
+            var byName = await drugService.SearchAsync(name, page: 1, pageSize: 6, hydrateImages: false, ct: ct);
+            for (var i = 0; i < byName.Items.Count; i++)
+            {
+                primaryResults.Add(byName.Items[i]);
+                allHits.Add(new CandidateSearchHit(byName.Items[i], QueryPriority: 0, SearchRank: i));
+            }
+        }
+
+        if (primaryResults.Count == 0)
+        {
+            var firstWord = name.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(firstWord) &&
+                firstWord.Length >= 3 &&
+                !string.Equals(firstWord, name, StringComparison.OrdinalIgnoreCase))
+            {
+                var byFirstWord = await drugService.SearchAsync(firstWord, page: 1, pageSize: 6, hydrateImages: false, ct: ct);
+                for (var i = 0; i < byFirstWord.Items.Count; i++)
+                {
+                    primaryResults.Add(byFirstWord.Items[i]);
+                    allHits.Add(new CandidateSearchHit(byFirstWord.Items[i], QueryPriority: 0, SearchRank: i));
+                }
+            }
+        }
+
+        var hasStrongPrimary = confidence.Equals("high", StringComparison.OrdinalIgnoreCase) &&
+            HasStrongMatch(primaryResults, name, conc, dosageForm);
+
+        if (!hasStrongPrimary && alternativeGuesses.Count > 0)
+        {
+            var queried = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+            var guessIndex = 0;
+            foreach (var rawGuess in alternativeGuesses.Take(3))
+            {
+                var guess = rawGuess?.Trim();
+                if (string.IsNullOrWhiteSpace(guess) || guess.Length < 2 || !queried.Add(guess))
+                {
+                    continue;
+                }
+
+                guessIndex++;
+                var guessQuery = string.IsNullOrWhiteSpace(conc) ? guess : $"{guess} {conc}";
+                var guessResults = await drugService.SearchAsync(guessQuery, page: 1, pageSize: 4, hydrateImages: false, ct: ct);
+                if (guessResults.Items.Count == 0 && !string.IsNullOrWhiteSpace(conc))
+                {
+                    guessResults = await drugService.SearchAsync(guess, page: 1, pageSize: 4, hydrateImages: false, ct: ct);
+                }
+
+                for (var i = 0; i < guessResults.Items.Count; i++)
+                {
+                    allHits.Add(new CandidateSearchHit(guessResults.Items[i], QueryPriority: guessIndex, SearchRank: i));
+                }
+            }
+        }
+
+        if (allHits.Count == 0)
+        {
+            return new List<DrugSearchItemDto>();
+        }
+
+        return RankCandidates(allHits, extractedName, concentration, dosageForm, maxResults: 3);
+    }
 
     /// <summary>
     /// Re-ranks deduplicated catalog search candidates by query origin, search rank,
@@ -29,11 +115,10 @@ public static partial class PrescriptionCandidateRanker
         string? dosageForm,
         int maxResults = 3)
     {
-        var targetStrengths = ExtractStrengths(concentration);
+        var targetStrengths = DrugStrengthMatcher.ExtractStrengths(concentration);
         var targetForm = NormalizeDosageForm(dosageForm);
         var primaryBrand = ExtractFirstWord(extractedName);
 
-        // Deduplicate by Drug.Id, keeping the best (lowest) QueryPriority / SearchRank hit
         var bestHitByDrugId = new Dictionary<int, CandidateSearchHit>();
         foreach (var hit in hits)
         {
@@ -80,11 +165,11 @@ public static partial class PrescriptionCandidateRanker
             return false;
         }
 
-        var targetStrengths = ExtractStrengths(concentration);
+        var targetStrengths = DrugStrengthMatcher.ExtractStrengths(concentration);
         if (targetStrengths.Count > 0)
         {
-            var candidateStrengths = ExtractStrengths($"{top.Concentration} {top.CommercialNameEn}");
-            if (candidateStrengths.Count > 0 && !StrengthsMatch(targetStrengths, candidateStrengths))
+            var candidateStrengths = DrugStrengthMatcher.ExtractStrengths($"{top.Concentration} {top.CommercialNameEn}");
+            if (candidateStrengths.Count > 0 && !DrugStrengthMatcher.StrengthsMatch(targetStrengths, candidateStrengths))
             {
                 return false;
             }
@@ -111,10 +196,10 @@ public static partial class PrescriptionCandidateRanker
     {
         var score = hit.QueryPriority switch
         {
-            0 => 35, // Primary extractedName query
-            1 => 20, // First alternativeGuess
-            2 => 15, // Second alternativeGuess
-            _ => 10  // Third+ alternativeGuess
+            0 => 35,
+            1 => 20,
+            2 => 15,
+            _ => 10
         };
 
         score += Math.Max(0, 12 - hit.SearchRank * 2);
@@ -125,17 +210,15 @@ public static partial class PrescriptionCandidateRanker
             score += 15;
         }
 
-        // Concentration / strength boost or mismatch penalty
         if (targetStrengths.Count > 0)
         {
-            var candidateStrengths = ExtractStrengths($"{hit.Drug.Concentration} {hit.Drug.CommercialNameEn}");
+            var candidateStrengths = DrugStrengthMatcher.ExtractStrengths($"{hit.Drug.Concentration} {hit.Drug.CommercialNameEn}");
             if (candidateStrengths.Count > 0)
             {
-                score += StrengthsMatch(targetStrengths, candidateStrengths) ? 60 : -25;
+                score += DrugStrengthMatcher.StrengthsMatch(targetStrengths, candidateStrengths) ? 60 : -25;
             }
         }
 
-        // Dosage form boost or mismatch penalty
         if (!string.IsNullOrEmpty(targetForm))
         {
             var candidateForm = DetectCandidateDosageForm(hit.Drug);
@@ -196,83 +279,5 @@ public static partial class PrescriptionCandidateRanker
             return string.Empty;
         }
         return text.Trim().Split([' ', '-', '/', '+'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
-    }
-
-    private static List<NormalizedStrength> ExtractStrengths(string? text)
-    {
-        var results = new List<NormalizedStrength>();
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return results;
-        }
-
-        foreach (Match match in StrengthRegex().Matches(text))
-        {
-            if (!decimal.TryParse(match.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var val) ||
-                val <= 0)
-            {
-                continue;
-            }
-
-            var unit = match.Groups[2].Success
-                ? match.Groups[2].Value.ToUpperInvariant()
-                : match.Groups[3].Value;
-
-            var normalized = unit switch
-            {
-                "G" or "GM" or "جم" => new NormalizedStrength(val * 1000m, "MG"),
-                "MG" or "مجم" or "ملجم" => new NormalizedStrength(val, "MG"),
-                "MCG" or "UG" or "ميكروجرام" => new NormalizedStrength(val, "MCG"),
-                "IU" => new NormalizedStrength(val, "IU"),
-                "%" => new NormalizedStrength(val, "%"),
-                _ => default
-            };
-
-            if (!string.IsNullOrEmpty(normalized.UnitFamily))
-            {
-                results.Add(normalized);
-            }
-        }
-
-        return results;
-    }
-
-    private static bool StrengthsMatch(
-        IReadOnlyList<NormalizedStrength> target,
-        IReadOnlyList<NormalizedStrength> candidate)
-    {
-        static bool Close(decimal a, decimal b)
-        {
-            var max = Math.Max(a, b);
-            return max > 0 && Math.Abs(a - b) / max <= 0.02m;
-        }
-
-        foreach (var t in target)
-        {
-            if (candidate.Any(c => c.UnitFamily == t.UnitFamily && Close(t.Value, c.Value)))
-            {
-                return true;
-            }
-        }
-
-        // Combination-drug sum match (e.g., 625 mg == 500 + 125 mg, 1 g == 875 + 125 mg)
-        foreach (var family in target.Select(s => s.UnitFamily).Distinct())
-        {
-            var tGroup = target.Where(s => s.UnitFamily == family).ToList();
-            var cGroup = candidate.Where(s => s.UnitFamily == family).ToList();
-            if (cGroup.Count == 0) continue;
-
-            if (tGroup.Count == 1 && cGroup.Count >= 2 && Close(tGroup[0].Value, cGroup.Sum(c => c.Value)))
-            {
-                return true;
-            }
-
-            if (cGroup.Count == 1 && tGroup.Count >= 2 && Close(cGroup[0].Value, tGroup.Sum(t => t.Value)))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 }

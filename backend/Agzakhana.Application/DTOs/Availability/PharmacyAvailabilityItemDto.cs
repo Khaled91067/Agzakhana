@@ -3,7 +3,8 @@ namespace Agzakhana.Application.DTOs.Availability;
 public record PharmacyAvailabilityItemDto(
     int PharmacyId,
     string PharmacyName,
-    decimal DeliveryFeeEgp,
+    string ScraperKey,
+    bool IsOnlineOnly,
     bool IsAvailable,
     decimal? LivePriceEgp,
     string? ProductUrl,
@@ -11,4 +12,5 @@ public record PharmacyAvailabilityItemDto(
     bool FromCache,
     string StatusNote,
     string? ErrorDetails = null,
-    string? MatchedProductName = null);
+    string? MatchedProductName = null,
+    double? NearestDistanceKm = null);

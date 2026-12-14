@@ -21,8 +21,6 @@ public record GroupedDrugCardDto(
     string? CategoryNameEn,
     string? CategoryNameAr,
     string? ImageUrl,
-    decimal? MinPrice,
-    decimal? MaxPrice,
     IReadOnlyList<DrugVariantDto> Variants);
 
 public record BrandBackfillResultDto(

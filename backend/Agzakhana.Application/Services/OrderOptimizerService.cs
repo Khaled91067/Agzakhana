@@ -1,8 +1,9 @@
 using Agzakhana.Application.DTOs.Availability;
 using Agzakhana.Application.DTOs.Drugs;
 using Agzakhana.Application.DTOs.Orders;
+using Agzakhana.Application.Helpers;
 using Agzakhana.Application.Interfaces;
-using Microsoft.Extensions.Caching.Memory;
+using Agzakhana.Application.Validation;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Agzakhana.Application.Services;
@@ -14,28 +15,35 @@ public class OrderOptimizerService : IOrderOptimizerService
     private const int MaxDrugLookupConcurrency = 4;
     private const string SamplePrescriptionsCacheKey = "orders:sample-prescriptions";
     private static readonly TimeSpan SamplePrescriptionsCacheTtl = TimeSpan.FromMinutes(30);
+    private static readonly IReadOnlyDictionary<string, double> EmptyDistances =
+        new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
 
     private readonly IDrugService _drugService;
     private readonly IAvailabilityService _availabilityService;
     private readonly IServiceScopeFactory? _scopeFactory;
-    private readonly IMemoryCache? _memoryCache;
+    private readonly IBoundedMemoryCache? _boundedCache;
+    private readonly IPharmacyBranchLocator? _branchLocator;
 
     public OrderOptimizerService(
         IDrugService drugService,
         IAvailabilityService availabilityService,
         IServiceScopeFactory? scopeFactory = null,
-        IMemoryCache? memoryCache = null)
+        IBoundedMemoryCache? boundedCache = null,
+        IPharmacyBranchLocator? branchLocator = null)
     {
         _drugService = drugService;
         _availabilityService = availabilityService;
         _scopeFactory = scopeFactory;
-        _memoryCache = memoryCache;
+        _boundedCache = boundedCache;
+        _branchLocator = branchLocator;
     }
 
     public async Task<OptimizeOrderResponseDto> OptimizeAsync(
         OptimizeOrderRequestDto request,
         CancellationToken ct = default)
     {
+        var hasCoordinates = CoordinateValidator.HasValidPair(request.Lat, request.Lng);
+
         var distinctDrugIds = (request.DrugIds ?? new List<int>())
             .Where(id => id > 0)
             .Distinct()
@@ -53,6 +61,10 @@ public class OrderOptimizerService : IOrderOptimizerService
                 nameof(request));
         }
 
+        var distancesTask = hasCoordinates && _branchLocator is not null
+            ? _branchLocator.GetNearestBranchDistancesAsync(request.Lat!.Value, request.Lng!.Value, ct)
+            : Task.FromResult(EmptyDistances);
+
         using var semaphore = new SemaphoreSlim(MaxDrugLookupConcurrency, MaxDrugLookupConcurrency);
 
         var lookupTasks = distinctDrugIds
@@ -60,11 +72,16 @@ public class OrderOptimizerService : IOrderOptimizerService
                 drugId,
                 request.AllowAlternatives,
                 request.ForceRefresh,
+                request.PickupOnly,
                 semaphore,
                 ct))
             .ToList();
 
-        var lookupOutcomes = await Task.WhenAll(lookupTasks);
+        var lookupsAllTask = Task.WhenAll(lookupTasks);
+        await Task.WhenAll(lookupsAllTask, distancesTask);
+
+        var lookupOutcomes = await lookupsAllTask;
+        var distances = await distancesTask;
 
         var fulfillableDrugs = new List<FulfillableDrug>(lookupOutcomes.Length);
         var unfulfilledDrugs = new List<UnfulfilledDrugDto>();
@@ -73,7 +90,15 @@ public class OrderOptimizerService : IOrderOptimizerService
         {
             if (outcome.Fulfillable is not null)
             {
-                fulfillableDrugs.Add(outcome.Fulfillable);
+                var enrichedOffers = distances.Count > 0
+                    ? outcome.Fulfillable.OffersByPharmacyId.ToDictionary(
+                        kvp => kvp.Key,
+                        kvp => !kvp.Value.IsOnlineOnly && distances.TryGetValue(kvp.Value.ScraperKey, out var km)
+                            ? kvp.Value with { NearestDistanceKm = km }
+                            : kvp.Value)
+                    : outcome.Fulfillable.OffersByPharmacyId;
+
+                fulfillableDrugs.Add(outcome.Fulfillable with { OffersByPharmacyId = enrichedOffers });
             }
             else if (outcome.Unfulfilled is not null)
             {
@@ -85,8 +110,6 @@ public class OrderOptimizerService : IOrderOptimizerService
         {
             return new OptimizeOrderResponseDto(
                 TotalDrugsCostEgp: 0m,
-                TotalDeliveryFeesEgp: 0m,
-                GrandTotalEgp: 0m,
                 PharmaciesCount: 0,
                 EstimatedSavingsEgp: 0m,
                 PharmacyOrders: new List<PharmacyOrderGroupDto>(),
@@ -101,71 +124,24 @@ public class OrderOptimizerService : IOrderOptimizerService
             .OrderBy(p => p.PharmacyId)
             .ToList();
 
-        const int maxExactOptimizationPharmacies = 15;
-        var pharmacyCount = pharmacies.Count;
-        if (pharmacyCount > maxExactOptimizationPharmacies)
-        {
-            throw new InvalidOperationException(
-                $"Exact subset optimization supports at most {maxExactOptimizationPharmacies} active pharmacies, but {pharmacyCount} were found.");
-        }
-
-        var subsetLimit = 1 << pharmacyCount;
-
-        SubsetEvaluation? bestPlan = null;
-        decimal worstValidGrandTotal = 0m;
-
-        // Exact subset enumeration (2^N - 1 subsets)
-        for (var mask = 1; mask < subsetLimit; mask++)
-        {
-            var subsetPharmacies = new List<PharmacyAvailabilityItemDto>();
-            for (var bit = 0; bit < pharmacyCount; bit++)
-            {
-                if ((mask & (1 << bit)) != 0)
-                {
-                    subsetPharmacies.Add(pharmacies[bit]);
-                }
-            }
-
-            var evaluation = EvaluateSubset(fulfillableDrugs, subsetPharmacies);
-            if (evaluation is null)
-            {
-                continue;
-            }
-
-            if (evaluation.GrandTotal > worstValidGrandTotal)
-            {
-                worstValidGrandTotal = evaluation.GrandTotal;
-            }
-
-            if (bestPlan is null || IsBetterPlan(evaluation, bestPlan))
-            {
-                bestPlan = evaluation;
-            }
-        }
+        var (bestPlan, worstValidDrugsCost) = PharmacySubsetSolver.FindBestPlan(fulfillableDrugs, pharmacies);
 
         if (bestPlan is null)
         {
             return new OptimizeOrderResponseDto(
                 TotalDrugsCostEgp: 0m,
-                TotalDeliveryFeesEgp: 0m,
-                GrandTotalEgp: 0m,
                 PharmaciesCount: 0,
                 EstimatedSavingsEgp: 0m,
                 PharmacyOrders: new List<PharmacyOrderGroupDto>(),
                 UnfulfilledDrugs: unfulfilledDrugs);
         }
 
-        // Baseline: buying each drug separately at its cheapest pharmacy (paying delivery per item)
-        var separatePurchaseBaseline = fulfillableDrugs.Sum(d =>
-        {
-            var cheapestOffer = d.OffersByPharmacyId.Values
-                .OrderBy(o => o.LivePriceEgp!.Value + o.DeliveryFeeEgp)
-                .First();
-            return cheapestOffer.LivePriceEgp!.Value + cheapestOffer.DeliveryFeeEgp;
-        });
+        // Baseline: buying each medication at its highest available price vs optimal plan
+        var highestPriceBaseline = fulfillableDrugs.Sum(d =>
+            d.OffersByPharmacyId.Values.Max(o => o.LivePriceEgp!.Value));
 
-        var comparisonBaseline = Math.Max(worstValidGrandTotal, separatePurchaseBaseline);
-        var estimatedSavings = Math.Max(0m, comparisonBaseline - bestPlan.GrandTotal);
+        var comparisonBaseline = Math.Max(worstValidDrugsCost, highestPriceBaseline);
+        var estimatedSavings = Math.Max(0m, comparisonBaseline - bestPlan.TotalDrugsCost);
 
         var orderGroups = bestPlan.AssignmentsByPharmacyId
             .Select(kvp =>
@@ -176,19 +152,20 @@ public class OrderOptimizerService : IOrderOptimizerService
                 return new PharmacyOrderGroupDto(
                     pharmacy.PharmacyId,
                     pharmacy.PharmacyName,
-                    pharmacy.DeliveryFeeEgp,
+                    pharmacy.ScraperKey,
+                    pharmacy.IsOnlineOnly,
+                    pharmacy.NearestDistanceKm,
                     subtotal,
-                    subtotal + pharmacy.DeliveryFeeEgp,
                     items);
             })
             .OrderByDescending(g => g.Items.Count)
-            .ThenBy(g => g.TotalWithDeliveryEgp)
+            .ThenBy(g => ProximityHelper.GetTier(g.IsOnlineOnly, g.NearestDistanceKm))
+            .ThenBy(g => g.NearestDistanceKm ?? double.MaxValue)
+            .ThenBy(g => g.DrugsSubtotalEgp)
             .ToList();
 
         return new OptimizeOrderResponseDto(
             TotalDrugsCostEgp: bestPlan.TotalDrugsCost,
-            TotalDeliveryFeesEgp: bestPlan.TotalDeliveryFees,
-            GrandTotalEgp: bestPlan.GrandTotal,
             PharmaciesCount: orderGroups.Count,
             EstimatedSavingsEgp: estimatedSavings,
             PharmacyOrders: orderGroups,
@@ -197,54 +174,21 @@ public class OrderOptimizerService : IOrderOptimizerService
 
     public async Task<List<SamplePrescriptionDto>> GetSamplePrescriptionsAsync(CancellationToken ct = default)
     {
-        if (_memoryCache is not null &&
-            _memoryCache.TryGetValue(SamplePrescriptionsCacheKey, out List<SamplePrescriptionDto>? cached) &&
+        if (_boundedCache is not null &&
+            _boundedCache.TryGetValue(SamplePrescriptionsCacheKey, out IReadOnlyList<SamplePrescriptionDto>? cached) &&
             cached is not null)
         {
-            return cached;
+            return new List<SamplePrescriptionDto>(cached);
         }
 
-        var samples = new List<SamplePrescriptionDto>();
+        var samples = await SamplePrescriptionCatalog.ResolveAllAsync(_drugService, ct);
 
-        var fluAndPainDrugs = await ResolveSampleDrugsAsync(new[] { "PANADOL EXTRA", "CONGESTAL", "BRUFEN 400" }, ct);
-        if (fluAndPainDrugs.Count > 0)
+        if (_boundedCache is not null && samples.Count > 0)
         {
-            samples.Add(new SamplePrescriptionDto(
-                Id: "family-flu-pain-relief",
-                Title: "Family Flu & Pain Relief",
-                TitleAr: "علاج البرد والمسكنات",
-                Description: "Includes Panadol Extra, Congestal, and Brufen 400 mg to showcase Paracetamol duplication warnings alongside 6-pharmacy cost optimization.",
-                DescriptionAr: "تضم بانادول إكسترا وكونجستال وبروفين 400 مجم لاستعراض تنبيه تكرار الباراسيتامول وتحسين التكلفة عبر الصيدليات الست.",
-                Drugs: fluAndPainDrugs));
-        }
-
-        var chronicCareDrugs = await ResolveSampleDrugsAsync(new[] { "CONCOR", "CATAFLAM", "ANTINAL" }, ct);
-        if (chronicCareDrugs.Count > 0)
-        {
-            samples.Add(new SamplePrescriptionDto(
-                Id: "chronic-care-essentials",
-                Title: "Chronic Care & Anti-Inflammatory",
-                TitleAr: "أدوية الرعاية المزمنة والالتهابات",
-                Description: "Compares live stock and delivery fees across 6 Egyptian pharmacies for Concor, Cataflam, and Antinal to find the lowest-cost order plan.",
-                DescriptionAr: "مقارنة التوافر المباشر ومصاريف التوصيل عبر 6 صيدليات مصرية لكونكور وكتافلام وأنتينال لاختيار أقل خطة تكلفة.",
-                Drugs: chronicCareDrugs));
-        }
-
-        var antibioticDrugs = await ResolveSampleDrugsAsync(new[] { "AUGMENTIN 1 GM", "PANADOL" }, ct);
-        if (antibioticDrugs.Count > 0)
-        {
-            samples.Add(new SamplePrescriptionDto(
-                Id: "antibiotic-fever-care",
-                Title: "Antibiotic & Fever Care",
-                TitleAr: "مضاد حيوي وخافض للحرارة",
-                Description: "Checks live pharmacy availability for Augmentin 1 gm and Panadol, automatically substituting with exact-ingredient alternatives when needed.",
-                DescriptionAr: "فحص التوافر المباشر لأوجمنتين 1 جم وبانادول مع الاستبدال التلقائي ببديل مطابق للمادة الفعالة عند عدم التوافر.",
-                Drugs: antibioticDrugs));
-        }
-
-        if (_memoryCache is not null && samples.Count > 0)
-        {
-            _memoryCache.Set(SamplePrescriptionsCacheKey, samples, SamplePrescriptionsCacheTtl);
+            _boundedCache.Set<IReadOnlyList<SamplePrescriptionDto>>(
+                SamplePrescriptionsCacheKey,
+                samples.AsReadOnly(),
+                SamplePrescriptionsCacheTtl);
         }
 
         return samples;
@@ -254,6 +198,7 @@ public class OrderOptimizerService : IOrderOptimizerService
         int drugId,
         bool allowAlternatives,
         bool forceRefresh,
+        bool pickupOnly,
         SemaphoreSlim semaphore,
         CancellationToken ct)
     {
@@ -265,10 +210,10 @@ public class OrderOptimizerService : IOrderOptimizerService
                 using var scope = _scopeFactory.CreateScope();
                 var drugService = scope.ServiceProvider.GetRequiredService<IDrugService>();
                 var availabilityService = scope.ServiceProvider.GetRequiredService<IAvailabilityService>();
-                return await ResolveDrugCoreAsync(drugId, allowAlternatives, forceRefresh, drugService, availabilityService, ct);
+                return await ResolveDrugCoreAsync(drugId, allowAlternatives, forceRefresh, pickupOnly, drugService, availabilityService, ct);
             }
 
-            return await ResolveDrugCoreAsync(drugId, allowAlternatives, forceRefresh, _drugService, _availabilityService, ct);
+            return await ResolveDrugCoreAsync(drugId, allowAlternatives, forceRefresh, pickupOnly, _drugService, _availabilityService, ct);
         }
         finally
         {
@@ -280,6 +225,7 @@ public class OrderOptimizerService : IOrderOptimizerService
         int drugId,
         bool allowAlternatives,
         bool forceRefresh,
+        bool pickupOnly,
         IDrugService drugService,
         IAvailabilityService availabilityService,
         CancellationToken ct)
@@ -287,6 +233,9 @@ public class OrderOptimizerService : IOrderOptimizerService
         var availability = await availabilityService.GetDrugAvailabilityAsync(
             drugId,
             forceRefresh,
+            lat: null,
+            lng: null,
+            pickupOnly: false,
             ct);
 
         if (availability is null)
@@ -300,7 +249,7 @@ public class OrderOptimizerService : IOrderOptimizerService
                     Reason: "Drug was not found in the catalog."));
         }
 
-        var inStockOffers = ExtractValidOffers(availability.Pharmacies);
+        var inStockOffers = ExtractValidOffers(availability.Pharmacies, pickupOnly);
         if (inStockOffers.Count > 0)
         {
             return new DrugResolutionOutcome(
@@ -323,6 +272,7 @@ public class OrderOptimizerService : IOrderOptimizerService
                 drugService,
                 availabilityService,
                 forceRefresh,
+                pickupOnly,
                 ct);
 
             if (substitute is not null)
@@ -330,42 +280,33 @@ public class OrderOptimizerService : IOrderOptimizerService
                 return new DrugResolutionOutcome(Fulfillable: substitute, Unfulfilled: null);
             }
 
-            return new DrugResolutionOutcome(
-                Fulfillable: null,
-                Unfulfilled: new UnfulfilledDrugDto(
-                    availability.DrugId,
-                    availability.CommercialNameEn,
-                    availability.CommercialNameAr,
-                    Reason: "Out of stock across all pharmacies and no available alternative was found."));
+            return BuildOutOfStockOutcome(
+                availability,
+                pickupOnly,
+                "Out of stock across all pharmacies and no available alternative was found.");
         }
 
+        return BuildOutOfStockOutcome(
+            availability,
+            pickupOnly,
+            "Out of stock across all pharmacies (smart alternatives disabled).");
+    }
+
+    private static DrugResolutionOutcome BuildOutOfStockOutcome(
+        DrugAvailabilityResponseDto availability,
+        bool pickupOnly,
+        string defaultReason)
+    {
+        var hasOnlineOnlyStock = pickupOnly && ExtractValidOffers(availability.Pharmacies, pickupOnly: false).Count > 0;
         return new DrugResolutionOutcome(
             Fulfillable: null,
             Unfulfilled: new UnfulfilledDrugDto(
                 availability.DrugId,
                 availability.CommercialNameEn,
                 availability.CommercialNameAr,
-                Reason: "Out of stock across all pharmacies (smart alternatives disabled)."));
-    }
-
-    private async Task<List<DrugSearchItemDto>> ResolveSampleDrugsAsync(
-        IEnumerable<string> queries,
-        CancellationToken ct)
-    {
-        var resolved = new List<DrugSearchItemDto>();
-        var seenIds = new HashSet<int>();
-
-        foreach (var query in queries)
-        {
-            var searchResult = await _drugService.SearchAsync(query, page: 1, pageSize: 5, ct);
-            var pick = searchResult.Items.FirstOrDefault(m => seenIds.Add(m.Id));
-            if (pick is not null)
-            {
-                resolved.Add(pick);
-            }
-        }
-
-        return resolved;
+                Reason: hasOnlineOnlyStock
+                    ? "Only available via online-only pharmacies (nearby branches filter enabled)."
+                    : defaultReason));
     }
 
     private static async Task<FulfillableDrug?> TryFindAvailableAlternativeAsync(
@@ -373,6 +314,7 @@ public class OrderOptimizerService : IOrderOptimizerService
         IDrugService drugService,
         IAvailabilityService availabilityService,
         bool forceRefresh,
+        bool pickupOnly,
         CancellationToken ct)
     {
         var alternativesResponse = await drugService.GetAlternativesAsync(
@@ -381,7 +323,8 @@ public class OrderOptimizerService : IOrderOptimizerService
             pageSize: MaxAlternativesToCheck,
             cheaperOnly: false,
             exactConcentration: false,
-            ct);
+            hydrateImages: false,
+            ct: ct);
         if (alternativesResponse is null || alternativesResponse.Alternatives.Items.Count == 0)
         {
             return null;
@@ -396,6 +339,9 @@ public class OrderOptimizerService : IOrderOptimizerService
             var altAvailability = await availabilityService.GetDrugAvailabilityAsync(
                 alt.Id,
                 forceRefresh,
+                lat: null,
+                lng: null,
+                pickupOnly: false,
                 ct);
 
             if (altAvailability is null)
@@ -403,7 +349,7 @@ public class OrderOptimizerService : IOrderOptimizerService
                 continue;
             }
 
-            var offers = ExtractValidOffers(altAvailability.Pharmacies);
+            var offers = ExtractValidOffers(altAvailability.Pharmacies, pickupOnly);
             if (offers.Count > 0)
             {
                 return new FulfillableDrug(
@@ -422,117 +368,20 @@ public class OrderOptimizerService : IOrderOptimizerService
     }
 
     private static Dictionary<int, PharmacyAvailabilityItemDto> ExtractValidOffers(
-        List<PharmacyAvailabilityItemDto> pharmacies)
+        List<PharmacyAvailabilityItemDto> pharmacies,
+        bool pickupOnly)
     {
         return pharmacies
-            .Where(p => p.IsAvailable && p.LivePriceEgp.HasValue && p.LivePriceEgp.Value > 0)
+            .Where(p =>
+                p.IsAvailable &&
+                p.LivePriceEgp.HasValue &&
+                p.LivePriceEgp.Value > 0 &&
+                (!pickupOnly || !p.IsOnlineOnly))
             .GroupBy(p => p.PharmacyId)
             .ToDictionary(g => g.Key, g => g.First());
-    }
-
-    private static SubsetEvaluation? EvaluateSubset(
-        List<FulfillableDrug> drugs,
-        List<PharmacyAvailabilityItemDto> subsetPharmacies)
-    {
-        var subsetPharmacyIds = subsetPharmacies.Select(p => p.PharmacyId).ToHashSet();
-        var pharmacyLookup = subsetPharmacies.ToDictionary(p => p.PharmacyId);
-        var assignments = new Dictionary<int, List<PlannedDrugItemDto>>();
-        decimal totalDrugsCost = 0m;
-
-        foreach (var drug in drugs)
-        {
-            PharmacyAvailabilityItemDto? bestOffer = null;
-
-            foreach (var pharmacyId in subsetPharmacyIds)
-            {
-                if (!drug.OffersByPharmacyId.TryGetValue(pharmacyId, out var offer))
-                {
-                    continue;
-                }
-
-                if (bestOffer is null ||
-                    offer.LivePriceEgp!.Value < bestOffer.LivePriceEgp!.Value ||
-                    (offer.LivePriceEgp.Value == bestOffer.LivePriceEgp.Value &&
-                     offer.DeliveryFeeEgp < bestOffer.DeliveryFeeEgp) ||
-                    (offer.LivePriceEgp.Value == bestOffer.LivePriceEgp.Value &&
-                     offer.DeliveryFeeEgp == bestOffer.DeliveryFeeEgp &&
-                     offer.PharmacyId < bestOffer.PharmacyId))
-                {
-                    bestOffer = offer;
-                }
-            }
-
-            if (bestOffer is null)
-            {
-                // This subset cannot cover all fulfillable drugs
-                return null;
-            }
-
-            if (!assignments.TryGetValue(bestOffer.PharmacyId, out var list))
-            {
-                list = new List<PlannedDrugItemDto>();
-                assignments[bestOffer.PharmacyId] = list;
-            }
-
-            var price = bestOffer.LivePriceEgp!.Value;
-            totalDrugsCost += price;
-
-            list.Add(new PlannedDrugItemDto(
-                drug.RequestedDrugId,
-                drug.RequestedDrugNameEn,
-                drug.RequestedDrugNameAr,
-                drug.IsSubstituted,
-                drug.FulfilledDrugId,
-                drug.FulfilledDrugNameEn,
-                drug.FulfilledDrugNameAr,
-                price,
-                bestOffer.ProductUrl));
-        }
-
-        var totalDeliveryFees = assignments.Keys.Sum(id => pharmacyLookup[id].DeliveryFeeEgp);
-        var grandTotal = totalDrugsCost + totalDeliveryFees;
-
-        return new SubsetEvaluation(
-            assignments,
-            totalDrugsCost,
-            totalDeliveryFees,
-            grandTotal,
-            assignments.Count);
-    }
-
-    private static bool IsBetterPlan(SubsetEvaluation candidate, SubsetEvaluation currentBest)
-    {
-        if (candidate.GrandTotal != currentBest.GrandTotal)
-        {
-            return candidate.GrandTotal < currentBest.GrandTotal;
-        }
-
-        if (candidate.PharmaciesUsed != currentBest.PharmaciesUsed)
-        {
-            return candidate.PharmaciesUsed < currentBest.PharmaciesUsed;
-        }
-
-        return candidate.TotalDeliveryFees < currentBest.TotalDeliveryFees;
     }
 
     private sealed record DrugResolutionOutcome(
         FulfillableDrug? Fulfillable,
         UnfulfilledDrugDto? Unfulfilled);
-
-    private sealed record FulfillableDrug(
-        int RequestedDrugId,
-        string RequestedDrugNameEn,
-        string RequestedDrugNameAr,
-        bool IsSubstituted,
-        int FulfilledDrugId,
-        string FulfilledDrugNameEn,
-        string FulfilledDrugNameAr,
-        Dictionary<int, PharmacyAvailabilityItemDto> OffersByPharmacyId);
-
-    private sealed record SubsetEvaluation(
-        Dictionary<int, List<PlannedDrugItemDto>> AssignmentsByPharmacyId,
-        decimal TotalDrugsCost,
-        decimal TotalDeliveryFees,
-        decimal GrandTotal,
-        int PharmaciesUsed);
 }

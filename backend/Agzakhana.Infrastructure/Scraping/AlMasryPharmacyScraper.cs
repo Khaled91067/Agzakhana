@@ -92,12 +92,11 @@ public class AlMasryPharmacyScraper : IPharmacyScraper
                 var price = ExtractPriceEgp(item);
                 var imageUrl = ExtractImageUrl(item);
 
-                var hasArabic = name.Any(c => c >= '\u0600' && c <= '\u06FF');
-                var hasLatin = name.Any(c => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+                var (titleEn, titleAr) = ScraperHttpHelper.SplitBilingualTitle(name, preferArabicOnly: true);
 
                 results.Add(new ScrapedProductCandidate(
-                    TitleEn: hasLatin && !hasArabic ? name : string.Empty,
-                    TitleAr: hasArabic ? name : null,
+                    TitleEn: titleEn,
+                    TitleAr: titleAr,
                     PriceEgp: price,
                     IsAvailable: isInStock && price.HasValue && price.Value > 0,
                     ProductUrl: productUrl,
@@ -116,25 +115,13 @@ public class AlMasryPharmacyScraper : IPharmacyScraper
     {
         if (!item.TryGetProperty("price_range", out var rangeEl) || rangeEl.ValueKind != JsonValueKind.Object ||
             !rangeEl.TryGetProperty("minimum_price", out var minEl) || minEl.ValueKind != JsonValueKind.Object ||
-            !minEl.TryGetProperty("final_price", out var finalEl) || finalEl.ValueKind != JsonValueKind.Object ||
-            !finalEl.TryGetProperty("value", out var valueEl))
+            !minEl.TryGetProperty("final_price", out var finalEl) || finalEl.ValueKind != JsonValueKind.Object)
         {
             return null;
         }
 
-        if (valueEl.ValueKind == JsonValueKind.Number && valueEl.TryGetDecimal(out var dec) && dec > 0)
-        {
-            return Math.Round(dec, 2, MidpointRounding.AwayFromZero);
-        }
-
-        if (valueEl.ValueKind == JsonValueKind.String &&
-            decimal.TryParse(valueEl.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed) &&
-            parsed > 0)
-        {
-            return Math.Round(parsed, 2, MidpointRounding.AwayFromZero);
-        }
-
-        return null;
+        var dec = ScraperHttpHelper.GetPositiveDecimal(finalEl, "value");
+        return dec.HasValue ? Math.Round(dec.Value, 2, MidpointRounding.AwayFromZero) : null;
     }
 
     private static string? ExtractImageUrl(JsonElement item)

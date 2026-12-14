@@ -3,7 +3,8 @@ namespace Agzakhana.Application.DTOs.Orders;
 public record PharmacyOrderGroupDto(
     int PharmacyId,
     string PharmacyName,
-    decimal DeliveryFeeEgp,
+    string ScraperKey,
+    bool IsOnlineOnly,
+    double? NearestDistanceKm,
     decimal DrugsSubtotalEgp,
-    decimal TotalWithDeliveryEgp,
     List<PlannedDrugItemDto> Items);
