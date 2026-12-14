@@ -18,5 +18,10 @@ export const routes: Routes = [
     loadComponent: () =>
       import('./pages/optimizer-page/optimizer-page.component').then((m) => m.OptimizerPageComponent)
   },
+  {
+    path: 'triage',
+    loadComponent: () =>
+      import('./pages/triage-page/symptom-triage.component').then((m) => m.SymptomTriageComponent)
+  },
   { path: '**', redirectTo: '' }
 ];

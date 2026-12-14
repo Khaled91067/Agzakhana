@@ -7,5 +7,6 @@ public sealed class MeilisearchOptions
     public string Url { get; set; } = "http://localhost:7700";
     public string MasterKey { get; set; } = string.Empty;
     public string IndexName { get; set; } = "drugs";
+    public string SymptomsIndexName { get; set; } = "symptoms";
     public bool Enabled { get; set; } = true;
 }

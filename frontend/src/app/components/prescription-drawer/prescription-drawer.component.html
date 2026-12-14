@@ -230,6 +230,31 @@
           </button>
         </div>
 
+        <div class="flex items-center justify-between gap-3">
+          <div>
+            <label for="drawer-pickup-only" class="text-sm font-semibold text-[#0F172A] dark:text-slate-100">
+              {{ i18n.t('drawer.pickupOnly') }}
+            </label>
+            <p class="text-xs text-[#475569] dark:text-slate-400">
+              {{ i18n.t('drawer.pickupOnlyHint') }}
+            </p>
+          </div>
+          <button
+            id="drawer-pickup-only"
+            type="button"
+            role="switch"
+            [attr.aria-checked]="cart.pickupOnly()"
+            (click)="cart.setPickupOnly(!cart.pickupOnly())"
+            class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+            [ngClass]="cart.pickupOnly() ? 'bg-[#0B1F3A] dark:bg-[#2563EB]' : 'bg-slate-300 dark:bg-slate-700'"
+          >
+            <span
+              class="inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition"
+              [ngClass]="cart.pickupOnly() ? 'translate-x-6 rtl:-translate-x-6' : 'translate-x-1 rtl:-translate-x-1'"
+            ></span>
+          </button>
+        </div>
+
         <button
           type="button"
           (click)="cart.optimize(false)"

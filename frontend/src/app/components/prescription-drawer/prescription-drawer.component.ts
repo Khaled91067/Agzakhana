@@ -6,7 +6,8 @@ import {
 } from '../../core/models/drug.models';
 import { I18nService } from '../../core/services/i18n.service';
 import { PrescriptionCartStore } from '../../core/stores/prescription-cart.store';
-import { DrugThumbnailComponent } from '../drug-thumbnail/drug-thumbnail.component';
+import { BodyScrollLock } from '../../core/utils/body-scroll-lock';
+import { DrugThumbnailComponent } from '../ui/drug-thumbnail/drug-thumbnail.component';
 
 @Component({
   selector: 'app-prescription-drawer',
@@ -19,12 +20,12 @@ export class PrescriptionDrawerComponent implements OnDestroy {
   readonly cart = inject(PrescriptionCartStore);
 
   private readonly drawerPanel = viewChild<ElementRef<HTMLElement>>('drawerPanel');
-  private isScrollLocked = false;
+  private readonly scrollLock = new BodyScrollLock();
 
   constructor() {
     effect(() => {
       const open = this.cart.isDrawerOpen();
-      this.setBodyScrollLock(open);
+      this.scrollLock.setLocked(open);
       if (open) {
         setTimeout(() => this.drawerPanel()?.nativeElement.focus(), 0);
       }
@@ -32,18 +33,7 @@ export class PrescriptionDrawerComponent implements OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.setBodyScrollLock(false);
-  }
-
-  private setBodyScrollLock(lock: boolean): void {
-    if (typeof document === 'undefined' || this.isScrollLocked === lock) {
-      return;
-    }
-    this.isScrollLocked = lock;
-    const current = Number(document.body.dataset['scrollLockCount'] || '0');
-    const next = Math.max(0, current + (lock ? 1 : -1));
-    document.body.dataset['scrollLockCount'] = String(next);
-    document.body.style.overflow = next > 0 ? 'hidden' : '';
+    this.scrollLock.setLocked(false);
   }
 
   @HostListener('document:keydown.escape')

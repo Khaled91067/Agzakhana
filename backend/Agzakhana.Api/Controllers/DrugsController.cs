@@ -4,7 +4,7 @@ using Agzakhana.Application.DTOs.Drugs;
 using Agzakhana.Application.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 
-namespace Agzakhana.Controllers;
+namespace Agzakhana.Api.Controllers;
 
 [ApiController]
 [Route("api/drugs")]
@@ -22,14 +22,6 @@ public class DrugsController : ControllerBase
         _drugService = drugService;
         _availabilityService = availabilityService;
         _drugImageProxyService = drugImageProxyService;
-    }
-
-    [HttpGet("popular")]
-    [ProducesResponseType(typeof(IReadOnlyList<GroupedDrugCardDto>), StatusCodes.Status200OK)]
-    public async Task<ActionResult<IReadOnlyList<GroupedDrugCardDto>>> GetPopular(CancellationToken ct = default)
-    {
-        var brands = await _drugService.GetPopularBrandsAsync(ct);
-        return Ok(brands);
     }
 
     [HttpGet("search")]
@@ -90,6 +82,7 @@ public class DrugsController : ControllerBase
             pageSize,
             cheaperOnly,
             exactConcentration,
+            hydrateImages: true,
             ct);
         if (result is null)
         {
@@ -101,18 +94,36 @@ public class DrugsController : ControllerBase
 
     [HttpGet("{id:int:min(1)}/availability")]
     [ProducesResponseType(typeof(DrugAvailabilityResponseDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult<DrugAvailabilityResponseDto>> GetAvailability(
         int id,
         [FromQuery] bool forceRefresh = false,
+        [FromQuery] double? lat = null,
+        [FromQuery] double? lng = null,
+        [FromQuery] bool pickupOnly = false,
         CancellationToken ct = default)
     {
-        var result = await _availabilityService.GetDrugAvailabilityAsync(id, forceRefresh, ct);
-        if (result is null)
+        try
         {
-            return NotFound();
-        }
+            var result = await _availabilityService.GetDrugAvailabilityAsync(
+                id,
+                forceRefresh,
+                lat,
+                lng,
+                pickupOnly,
+                ct);
 
-        return Ok(result);
+            if (result is null)
+            {
+                return NotFound();
+            }
+
+            return Ok(result);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
     }
 }

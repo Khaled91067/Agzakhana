@@ -2,7 +2,9 @@ using System.Net;
 using Agzakhana.Application.Interfaces;
 using Agzakhana.Application.Options;
 using Agzakhana.Infrastructure.AI;
+using Agzakhana.Infrastructure.Caching;
 using Agzakhana.Infrastructure.Images;
+using Agzakhana.Infrastructure.Location;
 using Agzakhana.Infrastructure.Persistence;
 using Agzakhana.Infrastructure.Persistence.BrandBackfill;
 using Agzakhana.Infrastructure.Persistence.Repositories;
@@ -34,16 +36,21 @@ public static class DependencyInjection
             options.UseSqlServer(connectionString));
 
         services.AddMemoryCache();
+        services.AddSingleton<IBoundedMemoryCache>(_ => new BoundedMemoryCache(BoundedMemoryCache.DefaultSizeLimit));
 
         services.AddScoped<IDrugRepository, DrugRepository>();
         services.AddScoped<ICategoryRepository, CategoryRepository>();
         services.AddScoped<IAvailabilityRepository, AvailabilityRepository>();
+        services.AddScoped<ISymptomRepository, SymptomRepository>();
         services.AddScoped<IDrugBrandBackfillService, DrugBrandBackfillService>();
         services.AddScoped<DrugDatabaseSeeder>();
+        services.AddScoped<SymptomDatabaseSeeder>();
 
         services.Configure<MeilisearchOptions>(configuration.GetSection(MeilisearchOptions.SectionName));
         services.Configure<ScrapingOptions>(configuration.GetSection(ScrapingOptions.SectionName));
+        services.AddSingleton<MeilisearchClientPair>();
         services.AddSingleton<IDrugSearchEngine, MeilisearchDrugSearchEngine>();
+        services.AddSingleton<ISymptomSearchEngine, MeilisearchSymptomSearchEngine>();
 
         services.Configure<GeminiOptions>(configuration.GetSection(GeminiOptions.SectionName));
         services.AddHttpClient(GeminiApiClient.HttpClientName, client =>
@@ -51,15 +58,11 @@ public static class DependencyInjection
             client.Timeout = TimeSpan.FromSeconds(90);
         });
         services.AddScoped<GeminiApiClient>();
-        services.AddScoped<PrescriptionVisionScanner>();
-        services.AddScoped<DrugInteractionCheckerHandler>();
-        services.AddScoped<IDrugCategoryClassifierService>(sp => new GeminiDrugCategoryClassifierService(
-            sp.GetRequiredService<AppDbContext>(),
-            sp.GetRequiredService<GeminiApiClient>(),
-            sp.GetRequiredService<ILogger<GeminiDrugCategoryClassifierService>>()));
-        services.AddScoped<IPrescriptionAiService>(sp => new GeminiPrescriptionAiService(
-            sp.GetRequiredService<PrescriptionVisionScanner>(),
-            sp.GetRequiredService<DrugInteractionCheckerHandler>()));
+        services.AddScoped<IPrescriptionScanner, PrescriptionVisionScanner>();
+        services.AddScoped<IDrugInteractionChecker, DrugInteractionCheckerHandler>();
+        services.AddScoped<ISymptomTriageService, SymptomSpecialtyTriageHandler>();
+        services.AddScoped<IDrugCategoryClassifierService, GeminiDrugCategoryClassifierService>();
+        services.AddScoped<IIngredientSideEffectMapperService, GeminiIngredientSideEffectMapperService>();
 
         // Register all 7 live pharmacy scrapers
         RegisterScraper<SeifPharmacyScraper>(services);
@@ -70,13 +73,22 @@ public static class DependencyInjection
         RegisterScraper<AlMasryPharmacyScraper>(services);
         RegisterScraper<DelmarAttallaPharmacyScraper>(services);
 
-        // Extensible real-time drug image hydration providers (ordered by Priority)
-        services.AddTransient<IDrugImageProvider, ChefaaImageProvider>();
-        services.AddTransient<IDrugImageProvider, SeifImageProvider>();
-        services.AddTransient<IDrugImageProvider, AlFouadImageProvider>();
-        services.AddTransient<IDrugImageProvider, VezeetaImageProvider>();
+        // Real-time drug image hydration & CORS/CORP-safe proxy
         services.AddScoped<IDrugImageHydrationService, DrugImageHydrationService>();
         services.AddScoped<IDrugImageProxyService, DrugImageProxyService>();
+
+        // OpenStreetMap Overpass API proximity locator
+        services.AddHttpClient(OverpassPharmacyBranchLocator.HttpClientName, client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(7);
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("Agzakhana/1.0 (+https://agzakhana.eg)");
+                client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+            {
+                AutomaticDecompression = DecompressionMethods.All
+            });
+        services.AddSingleton<IPharmacyBranchLocator, OverpassPharmacyBranchLocator>();
 
         // CORS/CORP-safe image proxy HttpClient
         services.AddHttpClient(DrugImageProxyHttpClientName, client =>

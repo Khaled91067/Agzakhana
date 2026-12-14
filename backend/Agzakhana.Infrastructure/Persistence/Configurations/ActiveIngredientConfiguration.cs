@@ -16,5 +16,7 @@ public class ActiveIngredientConfiguration : IEntityTypeConfiguration<ActiveIngr
 
         builder.HasIndex(a => a.Name)
             .IsUnique();
+
+        builder.HasIndex(a => a.SideEffectsMappedAtUtc);
     }
 }

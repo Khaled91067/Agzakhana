@@ -22,8 +22,8 @@ public class PharmacyConfiguration : IEntityTypeConfiguration<Pharmacy>
             .IsRequired()
             .HasMaxLength(300);
 
-        builder.Property(p => p.DeliveryFeeEgp)
-            .HasPrecision(18, 2);
+        builder.Property(p => p.IsOnlineOnly)
+            .HasDefaultValue(false);
 
         builder.Property(p => p.IsActive)
             .HasDefaultValue(true);

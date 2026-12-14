@@ -1,5 +1,5 @@
+using Agzakhana.Application.DTOs.Availability;
 using Agzakhana.Application.DTOs.Drugs;
-using Agzakhana.Application.Helpers;
 using Agzakhana.Application.Interfaces;
 using Agzakhana.Core.Entities;
 using Microsoft.EntityFrameworkCore;
@@ -53,6 +53,21 @@ public class DrugRepository : IDrugRepository
             .FirstOrDefaultAsync(d => d.Id == id, ct);
     }
 
+    public async Task<DrugAvailabilityTargetDto?> GetAvailabilityTargetByIdAsync(int id, CancellationToken ct = default)
+    {
+        return await _dbContext.Drugs
+            .AsNoTracking()
+            .Where(d => d.Id == id)
+            .Select(d => new DrugAvailabilityTargetDto(
+                d.Id,
+                d.CommercialNameEn,
+                d.CommercialNameAr,
+                d.Concentration,
+                d.ReferencePriceEgp,
+                d.ImageUrl))
+            .FirstOrDefaultAsync(ct);
+    }
+
     public async Task<List<DrugVariantDto>> GetSiblingVariantsAsync(
         int brandId,
         CancellationToken ct = default)
@@ -63,121 +78,24 @@ public class DrugRepository : IDrugRepository
             .OrderBy(d => d.ReferencePriceEgp.HasValue ? 0 : 1)
             .ThenBy(d => d.ReferencePriceEgp)
             .ThenBy(d => d.DosageLabel)
-            .Select(d => new
-            {
+            .Select(d => new BrandCardQueryHelper.BrandDrugRow(
                 d.Id,
                 d.CommercialNameEn,
                 d.CommercialNameAr,
+                d.ScientificNameRaw,
                 d.DosageLabel,
                 d.Concentration,
                 d.Route,
                 d.ReferencePriceEgp,
-                d.ImageUrl
-            })
+                d.ImageUrl))
             .ToListAsync(ct);
 
-        var stockMap = await LoadStockStatusMapAsync(drugs.Select(d => d.Id).ToList(), ct);
+        var stockMap = await BrandCardQueryHelper.LoadStockStatusMapAsync(
+            _dbContext,
+            drugs.Select(d => d.Id).ToList(),
+            ct);
 
-        return drugs.Select(d => new DrugVariantDto(
-            Id: d.Id,
-            FullName: d.CommercialNameEn,
-            NameAr: d.CommercialNameAr,
-            DosageLabel: !string.IsNullOrWhiteSpace(d.DosageLabel)
-                ? d.DosageLabel
-                : d.Concentration ?? d.Route ?? "Standard",
-            Concentration: d.Concentration,
-            Route: d.Route,
-            Price: d.ReferencePriceEgp,
-            ImageUrl: d.ImageUrl,
-            StockStatus: stockMap.TryGetValue(d.Id, out var status) ? status : "unknown")).ToList();
-    }
-
-    public async Task<List<GroupedDrugCardDto>> GetPopularBrandsAsync(
-        IReadOnlyList<string> brandSlugs,
-        CancellationToken ct = default)
-    {
-        if (brandSlugs.Count == 0)
-        {
-            return new List<GroupedDrugCardDto>();
-        }
-
-        var normalizedSlugs = brandSlugs.Select(s => s.Trim().ToLowerInvariant()).Distinct().ToList();
-
-        var brands = await _dbContext.DrugBrands
-            .AsNoTracking()
-            .Where(b => normalizedSlugs.Contains(b.Slug))
-            .Select(b => new
-            {
-                b.Id,
-                b.Name,
-                b.NameAr,
-                b.Slug,
-                CategorySlug = b.Category != null ? b.Category.Slug : null,
-                CategoryNameEn = b.Category != null ? b.Category.NameEn : null,
-                CategoryNameAr = b.Category != null ? b.Category.NameAr : null,
-                Drugs = b.Drugs
-                    .OrderBy(d => d.ReferencePriceEgp.HasValue ? 0 : 1)
-                    .ThenBy(d => d.ReferencePriceEgp)
-                    .ThenBy(d => d.DosageLabel)
-                    .Select(d => new
-                    {
-                        d.Id,
-                        d.CommercialNameEn,
-                        d.CommercialNameAr,
-                        d.ScientificNameRaw,
-                        d.DosageLabel,
-                        d.Concentration,
-                        d.Route,
-                        d.ReferencePriceEgp,
-                        d.ImageUrl
-                    })
-                    .ToList()
-            })
-            .ToListAsync(ct);
-
-        var orderMap = normalizedSlugs
-            .Select((slug, idx) => (slug, idx))
-            .ToDictionary(x => x.slug, x => x.idx, StringComparer.OrdinalIgnoreCase);
-
-        var orderedBrands = brands
-            .OrderBy(b => orderMap.TryGetValue(b.Slug, out var idx) ? idx : int.MaxValue)
-            .ToList();
-
-        var allDrugIds = orderedBrands.SelectMany(b => b.Drugs.Select(d => d.Id)).Distinct().ToList();
-        var stockMap = await LoadStockStatusMapAsync(allDrugIds, ct);
-
-        return orderedBrands
-            .Where(b => b.Drugs.Count > 0)
-            .Select(b =>
-            {
-                var variants = b.Drugs.Select(d => new DrugVariantDto(
-                    Id: d.Id,
-                    FullName: d.CommercialNameEn,
-                    NameAr: d.CommercialNameAr,
-                    DosageLabel: !string.IsNullOrWhiteSpace(d.DosageLabel)
-                        ? d.DosageLabel
-                        : d.Concentration ?? d.Route ?? "Standard",
-                    Concentration: d.Concentration,
-                    Route: d.Route,
-                    Price: d.ReferencePriceEgp,
-                    ImageUrl: d.ImageUrl,
-                    StockStatus: stockMap.TryGetValue(d.Id, out var status) ? status : "unknown")).ToList();
-
-                var priced = variants.Where(v => v.Price.HasValue).Select(v => v.Price!.Value).ToList();
-                return new GroupedDrugCardDto(
-                    BrandId: b.Id,
-                    BaseBrandName: b.Name,
-                    BaseBrandNameAr: b.NameAr,
-                    ScientificNameRaw: b.Drugs.FirstOrDefault(d => !string.IsNullOrWhiteSpace(d.ScientificNameRaw))?.ScientificNameRaw,
-                    CategorySlug: b.CategorySlug,
-                    CategoryNameEn: b.CategoryNameEn,
-                    CategoryNameAr: b.CategoryNameAr,
-                    ImageUrl: variants.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v.ImageUrl))?.ImageUrl,
-                    MinPrice: priced.Count > 0 ? priced.Min() : null,
-                    MaxPrice: priced.Count > 0 ? priced.Max() : null,
-                    Variants: variants);
-            })
-            .ToList();
+        return drugs.Select(d => BrandCardQueryHelper.MapVariant(d, stockMap)).ToList();
     }
 
     public async Task<List<GroupedDrugCardDto>> GetGroupedBrandsByDrugIdsAsync(
@@ -216,32 +134,7 @@ public class DrugRepository : IDrugRepository
         var brands = await _dbContext.DrugBrands
             .AsNoTracking()
             .Where(b => orderedBrandIds.Contains(b.Id))
-            .Select(b => new
-            {
-                b.Id,
-                b.Name,
-                b.NameAr,
-                CategorySlug = b.Category != null ? b.Category.Slug : null,
-                CategoryNameEn = b.Category != null ? b.Category.NameEn : null,
-                CategoryNameAr = b.Category != null ? b.Category.NameAr : null,
-                Drugs = b.Drugs
-                    .OrderBy(d => d.ReferencePriceEgp.HasValue ? 0 : 1)
-                    .ThenBy(d => d.ReferencePriceEgp)
-                    .ThenBy(d => d.DosageLabel)
-                    .Select(d => new
-                    {
-                        d.Id,
-                        d.CommercialNameEn,
-                        d.CommercialNameAr,
-                        d.ScientificNameRaw,
-                        d.DosageLabel,
-                        d.Concentration,
-                        d.Route,
-                        d.ReferencePriceEgp,
-                        d.ImageUrl
-                    })
-                    .ToList()
-            })
+            .Select(BrandCardQueryHelper.BrandCardProjection)
             .ToListAsync(ct);
 
         var orderMap = orderedBrandIds
@@ -252,41 +145,7 @@ public class DrugRepository : IDrugRepository
             .OrderBy(b => orderMap.TryGetValue(b.Id, out var idx) ? idx : int.MaxValue)
             .ToList();
 
-        var allDrugIds = sortedBrands.SelectMany(b => b.Drugs.Select(d => d.Id)).Distinct().ToList();
-        var stockMap = await LoadStockStatusMapAsync(allDrugIds, ct);
-
-        return sortedBrands
-            .Where(b => b.Drugs.Count > 0)
-            .Select(b =>
-            {
-                var variants = b.Drugs.Select(d => new DrugVariantDto(
-                    Id: d.Id,
-                    FullName: d.CommercialNameEn,
-                    NameAr: d.CommercialNameAr,
-                    DosageLabel: !string.IsNullOrWhiteSpace(d.DosageLabel)
-                        ? d.DosageLabel
-                        : d.Concentration ?? d.Route ?? "Standard",
-                    Concentration: d.Concentration,
-                    Route: d.Route,
-                    Price: d.ReferencePriceEgp,
-                    ImageUrl: d.ImageUrl,
-                    StockStatus: stockMap.TryGetValue(d.Id, out var status) ? status : "unknown")).ToList();
-
-                var priced = variants.Where(v => v.Price.HasValue).Select(v => v.Price!.Value).ToList();
-                return new GroupedDrugCardDto(
-                    BrandId: b.Id,
-                    BaseBrandName: b.Name,
-                    BaseBrandNameAr: b.NameAr,
-                    ScientificNameRaw: b.Drugs.FirstOrDefault(d => !string.IsNullOrWhiteSpace(d.ScientificNameRaw))?.ScientificNameRaw,
-                    CategorySlug: b.CategorySlug,
-                    CategoryNameEn: b.CategoryNameEn,
-                    CategoryNameAr: b.CategoryNameAr,
-                    ImageUrl: variants.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v.ImageUrl))?.ImageUrl,
-                    MinPrice: priced.Count > 0 ? priced.Min() : null,
-                    MaxPrice: priced.Count > 0 ? priced.Max() : null,
-                    Variants: variants);
-            })
-            .ToList();
+        return await BrandCardQueryHelper.BuildCardsAsync(_dbContext, sortedBrands, ct);
     }
 
     public async Task<(List<GroupedDrugCardDto> Items, int TotalCount)> SearchGroupedBrandsAsync(
@@ -312,96 +171,11 @@ public class DrugRepository : IDrugRepository
             .ThenBy(b => b.Name)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .Select(b => new
-            {
-                b.Id,
-                b.Name,
-                b.NameAr,
-                CategorySlug = b.Category != null ? b.Category.Slug : null,
-                CategoryNameEn = b.Category != null ? b.Category.NameEn : null,
-                CategoryNameAr = b.Category != null ? b.Category.NameAr : null,
-                Drugs = b.Drugs
-                    .OrderBy(d => d.ReferencePriceEgp.HasValue ? 0 : 1)
-                    .ThenBy(d => d.ReferencePriceEgp)
-                    .ThenBy(d => d.DosageLabel)
-                    .Select(d => new
-                    {
-                        d.Id,
-                        d.CommercialNameEn,
-                        d.CommercialNameAr,
-                        d.ScientificNameRaw,
-                        d.DosageLabel,
-                        d.Concentration,
-                        d.Route,
-                        d.ReferencePriceEgp,
-                        d.ImageUrl
-                    })
-                    .ToList()
-            })
+            .Select(BrandCardQueryHelper.BrandCardProjection)
             .ToListAsync(ct);
 
-        var allDrugIds = pageBrands.SelectMany(b => b.Drugs.Select(d => d.Id)).Distinct().ToList();
-        var stockMap = await LoadStockStatusMapAsync(allDrugIds, ct);
-
-        var cards = pageBrands
-            .Where(b => b.Drugs.Count > 0)
-            .Select(b =>
-            {
-                var variants = b.Drugs.Select(d => new DrugVariantDto(
-                    Id: d.Id,
-                    FullName: d.CommercialNameEn,
-                    NameAr: d.CommercialNameAr,
-                    DosageLabel: !string.IsNullOrWhiteSpace(d.DosageLabel)
-                        ? d.DosageLabel
-                        : d.Concentration ?? d.Route ?? "Standard",
-                    Concentration: d.Concentration,
-                    Route: d.Route,
-                    Price: d.ReferencePriceEgp,
-                    ImageUrl: d.ImageUrl,
-                    StockStatus: stockMap.TryGetValue(d.Id, out var status) ? status : "unknown")).ToList();
-
-                var priced = variants.Where(v => v.Price.HasValue).Select(v => v.Price!.Value).ToList();
-                return new GroupedDrugCardDto(
-                    BrandId: b.Id,
-                    BaseBrandName: b.Name,
-                    BaseBrandNameAr: b.NameAr,
-                    ScientificNameRaw: b.Drugs.FirstOrDefault(d => !string.IsNullOrWhiteSpace(d.ScientificNameRaw))?.ScientificNameRaw,
-                    CategorySlug: b.CategorySlug,
-                    CategoryNameEn: b.CategoryNameEn,
-                    CategoryNameAr: b.CategoryNameAr,
-                    ImageUrl: variants.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v.ImageUrl))?.ImageUrl,
-                    MinPrice: priced.Count > 0 ? priced.Min() : null,
-                    MaxPrice: priced.Count > 0 ? priced.Max() : null,
-                    Variants: variants);
-            })
-            .ToList();
-
+        var cards = await BrandCardQueryHelper.BuildCardsAsync(_dbContext, pageBrands, ct);
         return (cards, totalBrands);
-    }
-
-    private async Task<Dictionary<int, string>> LoadStockStatusMapAsync(
-        IReadOnlyCollection<int> drugIds,
-        CancellationToken ct)
-    {
-        if (drugIds.Count == 0)
-        {
-            return new Dictionary<int, string>();
-        }
-
-        var aggregates = await _dbContext.PharmacyDrugStocks
-            .AsNoTracking()
-            .Where(s => drugIds.Contains(s.DrugId))
-            .GroupBy(s => s.DrugId)
-            .Select(g => new
-            {
-                DrugId = g.Key,
-                AnyInStock = g.Any(s => s.IsAvailable)
-            })
-            .ToListAsync(ct);
-
-        return aggregates.ToDictionary(
-            a => a.DrugId,
-            a => DrugBrandGroupingHelper.ResolveStockStatus(hasCachedRows: true, anyInStock: a.AnyInStock));
     }
 
     public async Task<List<Drug>> GetByIdsAsync(IReadOnlyCollection<int> ids, CancellationToken ct = default)
@@ -432,37 +206,56 @@ public class DrugRepository : IDrugRepository
         var hasConcentration = !string.IsNullOrWhiteSpace(concentration);
         var applyCheaper = cheaperOnly && targetPriceEgp.HasValue;
 
-        var brandQuery = _dbContext.DrugBrands
+        var matchingDrugs = _dbContext.Drugs
             .AsNoTracking()
-            .Where(b => b.Drugs.Any(d =>
+            .Where(d =>
+                d.BrandId != null &&
                 d.Id != excludeDrugId &&
                 d.HasActiveIngredients &&
                 d.NormalizedIngredientsKey == normalizedIngredientsKey &&
                 (!hasRoute || d.Route == route) &&
                 (!hasConcentration || d.Concentration == concentration) &&
-                (!applyCheaper || (d.ReferencePriceEgp != null && d.ReferencePriceEgp < targetPriceEgp!.Value))));
+                (!applyCheaper || (d.ReferencePriceEgp != null && d.ReferencePriceEgp < targetPriceEgp!.Value)));
 
-        var totalBrands = await brandQuery.CountAsync(ct);
-
-        var pageBrands = await brandQuery
-            .Select(b => new
+        var groupedBrandsQuery = matchingDrugs
+            .GroupBy(d => d.BrandId!.Value)
+            .Select(g => new
             {
+                BrandId = g.Key,
+                MinVariantPrice = g.Min(d => d.ReferencePriceEgp)
+            });
+
+        var totalBrands = await groupedBrandsQuery.CountAsync(ct);
+        if (totalBrands == 0)
+        {
+            return (new List<GroupedDrugCardDto>(), 0);
+        }
+
+        var pageBrandIds = await groupedBrandsQuery
+            .OrderBy(g => g.MinVariantPrice.HasValue ? 0 : 1)
+            .ThenBy(g => g.MinVariantPrice)
+            .ThenBy(g => g.BrandId)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .Select(g => g.BrandId)
+            .ToListAsync(ct);
+
+        if (pageBrandIds.Count == 0)
+        {
+            return (new List<GroupedDrugCardDto>(), totalBrands);
+        }
+
+        var pageBrandsUnordered = await _dbContext.DrugBrands
+            .AsNoTracking()
+            .Where(b => pageBrandIds.Contains(b.Id))
+            .Select(b => new BrandCardQueryHelper.BrandCardRow(
                 b.Id,
                 b.Name,
                 b.NameAr,
-                CategorySlug = b.Category != null ? b.Category.Slug : null,
-                CategoryNameEn = b.Category != null ? b.Category.NameEn : null,
-                CategoryNameAr = b.Category != null ? b.Category.NameAr : null,
-                MinVariantPrice = b.Drugs
-                    .Where(d =>
-                        d.Id != excludeDrugId &&
-                        d.HasActiveIngredients &&
-                        d.NormalizedIngredientsKey == normalizedIngredientsKey &&
-                        (!hasRoute || d.Route == route) &&
-                        (!hasConcentration || d.Concentration == concentration) &&
-                        (!applyCheaper || (d.ReferencePriceEgp != null && d.ReferencePriceEgp < targetPriceEgp!.Value)))
-                    .Min(d => d.ReferencePriceEgp),
-                Drugs = b.Drugs
+                b.Category != null ? b.Category.Slug : null,
+                b.Category != null ? b.Category.NameEn : null,
+                b.Category != null ? b.Category.NameAr : null,
+                b.Drugs
                     .Where(d =>
                         d.Id != excludeDrugId &&
                         d.HasActiveIngredients &&
@@ -473,8 +266,7 @@ public class DrugRepository : IDrugRepository
                     .OrderBy(d => d.ReferencePriceEgp.HasValue ? 0 : 1)
                     .ThenBy(d => d.ReferencePriceEgp)
                     .ThenBy(d => d.DosageLabel)
-                    .Select(d => new
-                    {
+                    .Select(d => new BrandCardQueryHelper.BrandDrugRow(
                         d.Id,
                         d.CommercialNameEn,
                         d.CommercialNameAr,
@@ -483,69 +275,20 @@ public class DrugRepository : IDrugRepository
                         d.Concentration,
                         d.Route,
                         d.ReferencePriceEgp,
-                        d.ImageUrl
-                    })
-                    .ToList()
-            })
-            .OrderBy(b => b.MinVariantPrice.HasValue ? 0 : 1)
-            .ThenBy(b => b.MinVariantPrice)
-            .ThenBy(b => b.Name)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
+                        d.ImageUrl))
+                    .ToList()))
             .ToListAsync(ct);
 
-        var allDrugIds = pageBrands
-            .SelectMany(b => b.Drugs.Select(d => d.Id))
-            .Distinct()
+        var orderMap = pageBrandIds
+            .Select((id, idx) => (id, idx))
+            .ToDictionary(x => x.id, x => x.idx);
+
+        var pageBrands = pageBrandsUnordered
+            .OrderBy(b => orderMap.TryGetValue(b.Id, out var idx) ? idx : int.MaxValue)
+            .ThenBy(b => b.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var stockAggregates = await LoadStockStatusMapAsync(allDrugIds, ct);
-
-        var cards = new List<GroupedDrugCardDto>(pageBrands.Count);
-        foreach (var brand in pageBrands)
-        {
-            if (brand.Drugs.Count == 0)
-            {
-                continue;
-            }
-
-            var variants = brand.Drugs.Select(d => new DrugVariantDto(
-                Id: d.Id,
-                FullName: d.CommercialNameEn,
-                NameAr: d.CommercialNameAr,
-                DosageLabel: !string.IsNullOrWhiteSpace(d.DosageLabel)
-                    ? d.DosageLabel
-                    : d.Concentration ?? d.Route ?? "Standard",
-                Concentration: d.Concentration,
-                Route: d.Route,
-                Price: d.ReferencePriceEgp,
-                ImageUrl: d.ImageUrl,
-                StockStatus: stockAggregates.TryGetValue(d.Id, out var status) ? status : "unknown",
-                SavingsAmount: targetPriceEgp.HasValue && d.ReferencePriceEgp.HasValue
-                    ? targetPriceEgp.Value - d.ReferencePriceEgp.Value
-                    : null)).ToList();
-
-            var priced = variants.Where(v => v.Price.HasValue).Select(v => v.Price!.Value).ToList();
-            decimal? minPrice = priced.Count > 0 ? priced.Min() : null;
-            decimal? maxPrice = priced.Count > 0 ? priced.Max() : null;
-
-            var primaryImage = variants.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v.ImageUrl))?.ImageUrl;
-            var scientificName = brand.Drugs.FirstOrDefault(d => !string.IsNullOrWhiteSpace(d.ScientificNameRaw))?.ScientificNameRaw;
-
-            cards.Add(new GroupedDrugCardDto(
-                BrandId: brand.Id,
-                BaseBrandName: brand.Name,
-                BaseBrandNameAr: brand.NameAr,
-                ScientificNameRaw: scientificName,
-                CategorySlug: brand.CategorySlug,
-                CategoryNameEn: brand.CategoryNameEn,
-                CategoryNameAr: brand.CategoryNameAr,
-                ImageUrl: primaryImage,
-                MinPrice: minPrice,
-                MaxPrice: maxPrice,
-                Variants: variants));
-        }
-
+        var cards = await BrandCardQueryHelper.BuildCardsAsync(_dbContext, pageBrands, ct, targetPriceEgp);
         return (cards, totalBrands);
     }
 

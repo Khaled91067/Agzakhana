@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Agzakhana.Application.DTOs.Availability;
+using Agzakhana.Application.Helpers;
 
 namespace Agzakhana.Infrastructure.Scraping;
 
@@ -13,19 +14,11 @@ public record ScrapedProductCandidate(
 
 public static partial class ProductMatchValidator
 {
-    [GeneratedRegex(@"[\u064B-\u065F\u0670\u0640]", RegexOptions.CultureInvariant)]
-    private static partial Regex ArabicDiacriticsRegex();
-
     [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
     private static partial Regex WhitespaceRegex();
 
     [GeneratedRegex(@"^(\d+(?:\.\d+)?)\s*(GM|G|MG|MCG|UG|IU|ML|%)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SimpleConcentrationRegex();
-
-    [GeneratedRegex(
-        @"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(?:(MG|GM|G|MCG|UG|IU|%)(?![A-Za-z0-9])|(مجم|ملجم|جم|ميكروجرام))",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex StrengthTokenRegex();
 
     [GeneratedRegex(
         @"(?<!/\s*)(?<![A-Za-z0-9])(\d+)\s*(?:F\.?\s*C\.?\s*|S\.?\s*C\.?\s*|E\.?\s*C\.?\s*|SUGAR\s*C\.?\s*|FILM\s*COATED\s*|CHEWABLE\s*|EFFERVESCENT\s*|OPTIZORB\s*|CAPLETS?\s*)?(?:TABS?\.?|TABLETS?|CAPS?\.?|CAPSULES?|SACHETS?|VIALS?|AMPS?\.?|AMPOULES?|SUPP(?:OSITORIES)?|BOTTLES?|STRIPS?|BLISTERS?|قرص|اقراص|أقراص|كبسول|كبسولة|كبسولات|اكياس|أكياس)\b",
@@ -40,161 +33,173 @@ public static partial class ProductMatchValidator
     [GeneratedRegex(@"[A-Za-z][A-Za-z0-9]*", RegexOptions.CultureInvariant)]
     private static partial Regex FirstEnglishWordRegex();
 
+    private sealed record MatchCriteria(
+        string BrandEn,
+        string CleanedQueryEn,
+        string NormalizedArFull,
+        string PrimaryArToken,
+        List<string> ConcentrationVariants,
+        List<NormalizedStrength> TargetStrengths,
+        List<string> ExtraQueryWords,
+        int? TargetPackCount);
+
     public static ScrapedProductCandidate? SelectBestMatch(
         IEnumerable<ScrapedProductCandidate> candidates,
         DrugSearchContext context)
     {
         var brandEn = context.BrandTokenEn.Trim();
         var normalizedArFull = NormalizeArabic(context.CommercialNameAr);
-        var primaryArToken = ExtractPrimaryArabicToken(normalizedArFull);
-        var concentrationVariants = BuildConcentrationVariants(context.Concentration);
-        var targetStrengths = ExtractStrengths(context.Concentration);
+        var targetStrengths = DrugStrengthMatcher.ExtractStrengths(context.Concentration);
         if (targetStrengths.Count == 0)
         {
-            targetStrengths = ExtractStrengths(context.RawCommercialNameEn ?? context.CleanedQueryEn);
+            targetStrengths = DrugStrengthMatcher.ExtractStrengths(context.RawCommercialNameEn ?? context.CleanedQueryEn);
         }
-        var extraQueryWords = ExtractExtraQueryWords(context.CleanedQueryEn, brandEn);
-        var targetPackCount = ExtractPackCount(context.RawCommercialNameEn ?? context.CleanedQueryEn);
+
+        var criteria = new MatchCriteria(
+            BrandEn: brandEn,
+            CleanedQueryEn: context.CleanedQueryEn,
+            NormalizedArFull: normalizedArFull,
+            PrimaryArToken: ExtractPrimaryArabicToken(normalizedArFull),
+            ConcentrationVariants: BuildConcentrationVariants(context.Concentration),
+            TargetStrengths: targetStrengths,
+            ExtraQueryWords: ExtractExtraQueryWords(context.CleanedQueryEn, brandEn),
+            TargetPackCount: ExtractPackCount(context.RawCommercialNameEn ?? context.CleanedQueryEn));
 
         ScrapedProductCandidate? bestCandidate = null;
         var bestScore = int.MinValue;
 
         foreach (var candidate in candidates)
         {
-            var titleEn = candidate.TitleEn?.Trim() ?? string.Empty;
-            var titleAr = candidate.TitleAr?.Trim() ?? string.Empty;
-
-            if (string.IsNullOrWhiteSpace(titleEn) && string.IsNullOrWhiteSpace(titleAr))
+            var score = ScoreCandidate(candidate, criteria);
+            if (score.HasValue && score.Value > bestScore)
             {
-                continue;
-            }
-
-            var matchesBrandEn = !string.IsNullOrWhiteSpace(brandEn) &&
-                ContainsPrimaryBrandTokenEn(titleEn, brandEn);
-
-            var normalizedCandidateAr = NormalizeArabic($"{titleAr} {titleEn}");
-            var matchesBrandAr =
-                (!string.IsNullOrWhiteSpace(normalizedArFull) &&
-                 normalizedArFull.Length >= 3 &&
-                 normalizedCandidateAr.Contains(normalizedArFull, StringComparison.Ordinal)) ||
-                (!string.IsNullOrWhiteSpace(primaryArToken) &&
-                 ContainsPrimaryArabicBrandToken(normalizedCandidateAr, primaryArToken));
-
-            // Strict primary-brand requirement: never let secondary words (e.g., COLD, ACUTE, TABS, EXTRA)
-            // satisfy the match on their own, and reject unrelated products (shampoos/cosmetics/other brands).
-            if (!matchesBrandEn && !matchesBrandAr)
-            {
-                continue;
-            }
-
-            // Strict brand-head check: prevent matching a branded product (e.g., "Panadol Advance Paracetamol")
-            // when the target is a generic or different brand (e.g., "PARACETAMOL").
-            if (!string.IsNullOrWhiteSpace(titleEn) && !string.IsNullOrWhiteSpace(brandEn))
-            {
-                var candidateHeadWord = ExtractLeadingEnglishWord(titleEn);
-                if (!string.IsNullOrWhiteSpace(candidateHeadWord) &&
-                    !IsCompatibleBrandHead(candidateHeadWord, brandEn, context.CleanedQueryEn))
-                {
-                    continue;
-                }
-            }
-
-            // Strict concentration / strength matching: if both target and candidate specify a
-            // strength (e.g., 375 mg vs 625 mg), reject any mismatch.
-            var candidateStrengths = ExtractStrengths($"{titleEn} {titleAr}");
-            var hasStrengthMatch = false;
-            if (targetStrengths.Count > 0 && candidateStrengths.Count > 0)
-            {
-                hasStrengthMatch = StrengthsMatch(targetStrengths, candidateStrengths);
-                if (!hasStrengthMatch)
-                {
-                    continue;
-                }
-            }
-
-            // Pack-size / unit-count validation & scoring
-            var candidatePackCount = ExtractPackCount($"{titleEn} {titleAr}");
-            var packScoreAdjustment = 0;
-            if (targetPackCount.HasValue && candidatePackCount.HasValue)
-            {
-                if (targetPackCount.Value == candidatePackCount.Value)
-                {
-                    packScoreAdjustment = 80;
-                }
-                else
-                {
-                    var ratio = Math.Max(targetPackCount.Value, candidatePackCount.Value) /
-                                (double)Math.Min(targetPackCount.Value, candidatePackCount.Value);
-                    if (ratio > 1.5)
-                    {
-                        // Reject significant pack-size mismatch (e.g. 20 tabs vs 48 tabs)
-                        continue;
-                    }
-
-                    packScoreAdjustment = -25;
-                }
-            }
-
-            var score = packScoreAdjustment;
-            if (matchesBrandEn)
-            {
-                score += 50;
-                if (titleEn.StartsWith(brandEn, StringComparison.OrdinalIgnoreCase))
-                {
-                    score += 30;
-                }
-            }
-            if (matchesBrandAr)
-            {
-                score += 40;
-                if (!string.IsNullOrWhiteSpace(primaryArToken) &&
-                    NormalizeArabic(titleAr).StartsWith(primaryArToken, StringComparison.Ordinal))
-                {
-                    score += 20;
-                }
-            }
-
-            // Concentration scoring (strongly prefer exact concentration match)
-            if (hasStrengthMatch)
-            {
-                score += 100;
-            }
-            else if (concentrationVariants.Count > 0)
-            {
-                var combinedCompact = CompactForConcentration($"{titleEn} {titleAr}");
-                if (concentrationVariants.Any(v => combinedCompact.Contains(v, StringComparison.OrdinalIgnoreCase)))
-                {
-                    score += 100;
-                }
-            }
-
-            // Extra descriptor word matching (e.g., "EXTRA", "ADVANCE", "DUO", "FORTE")
-            foreach (var word in extraQueryWords)
-            {
-                if (ContainsBrandTokenEn(titleEn, word))
-                {
-                    score += 20;
-                }
-            }
-
-            if (candidate.IsAvailable)
-            {
-                score += 15;
-            }
-
-            if (candidate.PriceEgp.HasValue && candidate.PriceEgp.Value > 0)
-            {
-                score += 5;
-            }
-
-            if (score > bestScore)
-            {
-                bestScore = score;
+                bestScore = score.Value;
                 bestCandidate = candidate;
             }
         }
 
         return bestCandidate;
+    }
+
+    private static int? ScoreCandidate(ScrapedProductCandidate candidate, MatchCriteria criteria)
+    {
+        var titleEn = candidate.TitleEn?.Trim() ?? string.Empty;
+        var titleAr = candidate.TitleAr?.Trim() ?? string.Empty;
+
+        if (string.IsNullOrWhiteSpace(titleEn) && string.IsNullOrWhiteSpace(titleAr))
+        {
+            return null;
+        }
+
+        var matchesBrandEn = !string.IsNullOrWhiteSpace(criteria.BrandEn) &&
+            ContainsPrimaryBrandTokenEn(titleEn, criteria.BrandEn);
+
+        var normalizedCandidateAr = NormalizeArabic($"{titleAr} {titleEn}");
+        var matchesBrandAr =
+            (!string.IsNullOrWhiteSpace(criteria.NormalizedArFull) &&
+             criteria.NormalizedArFull.Length >= 3 &&
+             normalizedCandidateAr.Contains(criteria.NormalizedArFull, StringComparison.Ordinal)) ||
+            (!string.IsNullOrWhiteSpace(criteria.PrimaryArToken) &&
+             ContainsPrimaryArabicBrandToken(normalizedCandidateAr, criteria.PrimaryArToken));
+
+        if (!matchesBrandEn && !matchesBrandAr)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(titleEn) && !string.IsNullOrWhiteSpace(criteria.BrandEn))
+        {
+            var candidateHeadWord = ExtractLeadingEnglishWord(titleEn);
+            if (!string.IsNullOrWhiteSpace(candidateHeadWord) &&
+                !IsCompatibleBrandHead(candidateHeadWord, criteria.BrandEn, criteria.CleanedQueryEn))
+            {
+                return null;
+            }
+        }
+
+        var candidateStrengths = DrugStrengthMatcher.ExtractStrengths($"{titleEn} {titleAr}");
+        var hasStrengthMatch = false;
+        if (criteria.TargetStrengths.Count > 0 && candidateStrengths.Count > 0)
+        {
+            hasStrengthMatch = DrugStrengthMatcher.StrengthsMatch(criteria.TargetStrengths, candidateStrengths);
+            if (!hasStrengthMatch)
+            {
+                return null;
+            }
+        }
+
+        var candidatePackCount = ExtractPackCount($"{titleEn} {titleAr}");
+        var packScoreAdjustment = 0;
+        if (criteria.TargetPackCount.HasValue && candidatePackCount.HasValue)
+        {
+            if (criteria.TargetPackCount.Value == candidatePackCount.Value)
+            {
+                packScoreAdjustment = 80;
+            }
+            else
+            {
+                var ratio = Math.Max(criteria.TargetPackCount.Value, candidatePackCount.Value) /
+                            (double)Math.Min(criteria.TargetPackCount.Value, candidatePackCount.Value);
+                if (ratio > 1.5)
+                {
+                    return null;
+                }
+
+                packScoreAdjustment = -25;
+            }
+        }
+
+        var score = packScoreAdjustment;
+        if (matchesBrandEn)
+        {
+            score += 50;
+            if (titleEn.StartsWith(criteria.BrandEn, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 30;
+            }
+        }
+        if (matchesBrandAr)
+        {
+            score += 40;
+            if (!string.IsNullOrWhiteSpace(criteria.PrimaryArToken) &&
+                NormalizeArabic(titleAr).StartsWith(criteria.PrimaryArToken, StringComparison.Ordinal))
+            {
+                score += 20;
+            }
+        }
+
+        if (hasStrengthMatch)
+        {
+            score += 100;
+        }
+        else if (criteria.ConcentrationVariants.Count > 0)
+        {
+            var combinedCompact = CompactForConcentration($"{titleEn} {titleAr}");
+            if (criteria.ConcentrationVariants.Any(v => combinedCompact.Contains(v, StringComparison.OrdinalIgnoreCase)))
+            {
+                score += 100;
+            }
+        }
+
+        foreach (var word in criteria.ExtraQueryWords)
+        {
+            if (ContainsBrandTokenEn(titleEn, word))
+            {
+                score += 20;
+            }
+        }
+
+        if (candidate.IsAvailable)
+        {
+            score += 15;
+        }
+
+        if (candidate.PriceEgp.HasValue && candidate.PriceEgp.Value > 0)
+        {
+            score += 5;
+        }
+
+        return score;
     }
 
     public static int? ExtractPackCount(string? text)
@@ -286,95 +291,6 @@ public static partial class ProductMatchValidator
         return Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
-    private readonly record struct NormalizedStrength(decimal Value, string UnitFamily);
-
-    private static List<NormalizedStrength> ExtractStrengths(string? text)
-    {
-        var results = new List<NormalizedStrength>();
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return results;
-        }
-
-        foreach (Match match in StrengthTokenRegex().Matches(text))
-        {
-            if (!decimal.TryParse(
-                    match.Groups[1].Value,
-                    System.Globalization.NumberStyles.Number,
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    out var rawValue) || rawValue <= 0)
-            {
-                continue;
-            }
-
-            var unit = match.Groups[2].Success
-                ? match.Groups[2].Value.ToUpperInvariant()
-                : match.Groups[3].Value;
-
-            var normalized = unit switch
-            {
-                "G" or "GM" or "جم" => new NormalizedStrength(rawValue * 1000m, "MG"),
-                "MG" or "مجم" or "ملجم" => new NormalizedStrength(rawValue, "MG"),
-                "MCG" or "UG" or "ميكروجرام" => new NormalizedStrength(rawValue, "MCG"),
-                "IU" => new NormalizedStrength(rawValue, "IU"),
-                "%" => new NormalizedStrength(rawValue, "%"),
-                _ => default
-            };
-
-            if (!string.IsNullOrEmpty(normalized.UnitFamily))
-            {
-                results.Add(normalized);
-            }
-        }
-
-        return results;
-    }
-
-    private static bool StrengthsMatch(
-        IReadOnlyList<NormalizedStrength> targetStrengths,
-        IReadOnlyList<NormalizedStrength> candidateStrengths)
-    {
-        static bool ValuesClose(decimal a, decimal b)
-        {
-            var max = Math.Max(a, b);
-            return max > 0 && Math.Abs(a - b) / max <= 0.02m;
-        }
-
-        // Direct match on any strength value in the same unit family
-        foreach (var target in targetStrengths)
-        {
-            if (candidateStrengths.Any(c => c.UnitFamily == target.UnitFamily && ValuesClose(target.Value, c.Value)))
-            {
-                return true;
-            }
-        }
-
-        // Combination-drug sum match (e.g., 625 mg == 500 + 125 mg, or 1 g == 875 + 125 mg)
-        foreach (var unitFamily in targetStrengths.Select(s => s.UnitFamily).Distinct())
-        {
-            var targetGroup = targetStrengths.Where(s => s.UnitFamily == unitFamily).ToList();
-            var candidateGroup = candidateStrengths.Where(s => s.UnitFamily == unitFamily).ToList();
-            if (candidateGroup.Count == 0)
-            {
-                continue;
-            }
-
-            if (targetGroup.Count == 1 && candidateGroup.Count >= 2 &&
-                ValuesClose(targetGroup[0].Value, candidateGroup.Sum(c => c.Value)))
-            {
-                return true;
-            }
-
-            if (candidateGroup.Count == 1 && targetGroup.Count >= 2 &&
-                ValuesClose(candidateGroup[0].Value, targetGroup.Sum(t => t.Value)))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private static List<string> BuildConcentrationVariants(string? concentration)
     {
         var variants = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -463,23 +379,8 @@ public static partial class ProductMatchValidator
         return result;
     }
 
-    public static string NormalizeArabic(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return string.Empty;
-        }
-
-        var stripped = ArabicDiacriticsRegex().Replace(text, string.Empty);
-        var normalized = stripped
-            .Replace('أ', 'ا')
-            .Replace('إ', 'ا')
-            .Replace('آ', 'ا')
-            .Replace('ة', 'ه')
-            .Replace('ى', 'ي');
-
-        return WhitespaceRegex().Replace(normalized, " ").Trim();
-    }
+    public static string NormalizeArabic(string? text) =>
+        ArabicTextNormalizer.Normalize(text);
 
     private static string ExtractPrimaryArabicToken(string normalizedArabic)
     {

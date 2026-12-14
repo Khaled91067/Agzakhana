@@ -111,6 +111,12 @@ export class I18nService {
     return route;
   }
 
+  pickText(en: string | null | undefined, ar: string | null | undefined): string {
+    const cleanEn = en?.trim() || '';
+    const cleanAr = ar?.trim() || '';
+    return this.lang() === 'ar' ? (cleanAr || cleanEn) : (cleanEn || cleanAr);
+  }
+
   pickName(
     en: string | null | undefined,
     ar: string | null | undefined

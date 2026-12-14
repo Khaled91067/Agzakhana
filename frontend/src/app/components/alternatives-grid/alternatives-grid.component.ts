@@ -2,21 +2,26 @@ import { CommonModule } from '@angular/common';
 import { Component, ElementRef, computed, effect, inject, input, output, signal, viewChild } from '@angular/core';
 import {
   AlternativeMatchType,
-  DrugAlternativeItem,
   DrugAlternativesResponse,
+  DrugSearchItem,
   DrugVariant,
   GroupedDrugCard
 } from '../../core/models/drug.models';
 import { I18nService } from '../../core/services/i18n.service';
-import { DrugThumbnailComponent } from '../drug-thumbnail/drug-thumbnail.component';
-import { PaginationComponent } from '../pagination/pagination.component';
+import {
+  getSelectedVariant,
+  toDrugSearchItem
+} from '../../core/utils/drug-variant.utils';
+import { DosageChipsComponent } from '../ui/dosage-chips/dosage-chips.component';
+import { DrugThumbnailComponent } from '../ui/drug-thumbnail/drug-thumbnail.component';
+import { PaginationComponent } from '../ui/pagination/pagination.component';
 
 export type AlternativeFilter = 'all' | 'cheaper' | 'exactConcentration';
 
 @Component({
   selector: 'app-alternatives-grid',
   standalone: true,
-  imports: [CommonModule, DrugThumbnailComponent, PaginationComponent],
+  imports: [CommonModule, DrugThumbnailComponent, DosageChipsComponent, PaginationComponent],
   templateUrl: './alternatives-grid.component.html'
 })
 export class AlternativesGridComponent {
@@ -29,12 +34,11 @@ export class AlternativesGridComponent {
   readonly cartDrugIds = input.required<Set<number>>();
   readonly activeFilter = input<AlternativeFilter>('all');
 
-  readonly selectAlternative = output<DrugAlternativeItem>();
-  readonly addToCart = output<DrugAlternativeItem>();
+  readonly selectAlternative = output<DrugSearchItem>();
+  readonly addToCart = output<DrugSearchItem>();
   readonly pageChange = output<number>();
   readonly filterChange = output<AlternativeFilter>();
 
-  readonly maxCollapsedChips = 4;
   private readonly selectedVariantByBrand = signal<Record<number, number>>({});
   private readonly expandedBrands = signal<Record<number, boolean>>({});
 
@@ -74,19 +78,15 @@ export class AlternativesGridComponent {
   }
 
   getSelectedVariant(card: GroupedDrugCard): DrugVariant | null {
-    if (!card.variants || card.variants.length === 0) {
-      return null;
-    }
+    return getSelectedVariant(card, this.selectedVariantByBrand());
+  }
 
-    const chosenId = this.selectedVariantByBrand()[card.brandId];
-    if (chosenId !== undefined) {
-      const found = card.variants.find((v) => v.id === chosenId);
-      if (found) {
-        return found;
-      }
+  getThumbnailDrugId(card: GroupedDrugCard, active: DrugVariant): number {
+    if (active.imageUrl?.trim()) {
+      return active.id;
     }
-
-    return card.variants.find((v) => v.stockStatus === 'in_stock') ?? card.variants[0];
+    const hydratedVariant = card.variants.find((v) => !!v.imageUrl?.trim());
+    return hydratedVariant?.id ?? active.id;
   }
 
   selectVariant(brandId: number, variantId: number): void {
@@ -107,51 +107,12 @@ export class AlternativesGridComponent {
     }));
   }
 
-  getVisibleVariants(card: GroupedDrugCard, active: DrugVariant): DrugVariant[] {
-    if (this.isBrandExpanded(card.brandId) || card.variants.length <= this.maxCollapsedChips) {
-      return card.variants;
-    }
-
-    const head = card.variants.slice(0, this.maxCollapsedChips);
-    if (head.some((v) => v.id === active.id)) {
-      return head;
-    }
-
-    return [...card.variants.slice(0, this.maxCollapsedChips - 1), active];
-  }
-
-  getChipClasses(variant: DrugVariant, isSelected: boolean): string {
-    if (isSelected) {
-      return 'border-[#0B1F3A] bg-[#0B1F3A] text-white shadow-2xs dark:border-white dark:bg-white dark:text-[#0B1F3A]';
-    }
-    if (variant.stockStatus === 'out_of_stock') {
-      return 'border-red-200 bg-red-50 text-red-700 hover:border-red-300 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:border-red-700';
-    }
-    return 'border-slate-300/80 bg-slate-100/80 text-slate-700 hover:border-slate-400/80 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-800';
-  }
-
   emitSelect(card: GroupedDrugCard, variant: DrugVariant): void {
-    this.selectAlternative.emit(this.toAlternativeItem(card, variant));
+    this.selectAlternative.emit(toDrugSearchItem(card, variant));
   }
 
   emitAdd(card: GroupedDrugCard, variant: DrugVariant): void {
-    this.addToCart.emit(this.toAlternativeItem(card, variant));
-  }
-
-  private toAlternativeItem(card: GroupedDrugCard, variant: DrugVariant): DrugAlternativeItem {
-    return {
-      id: variant.id,
-      commercialNameEn: variant.fullName,
-      commercialNameAr: variant.nameAr ?? card.baseBrandNameAr ?? '',
-      concentration: variant.concentration,
-      route: variant.route,
-      manufacturer: null,
-      referencePriceEgp: variant.price,
-      priceDifferenceEgp: variant.savingsAmount !== null && variant.savingsAmount !== undefined
-        ? -variant.savingsAmount
-        : null,
-      imageUrl: variant.imageUrl ?? card.imageUrl ?? null
-    };
+    this.addToCart.emit(toDrugSearchItem(card, variant));
   }
 
   handlePageChange(nextPage: number): void {

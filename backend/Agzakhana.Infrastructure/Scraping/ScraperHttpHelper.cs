@@ -227,4 +227,15 @@ internal static class ScraperHttpHelper
 
         return null;
     }
+
+    public static (string TitleEn, string? TitleAr) SplitBilingualTitle(string name, bool preferArabicOnly = false)
+    {
+        var hasArabic = name.Any(c => c >= '\u0600' && c <= '\u06FF');
+        var hasLatin = name.Any(c => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+        var titleEn = preferArabicOnly
+            ? (hasLatin && !hasArabic ? name : string.Empty)
+            : (hasLatin || !hasArabic ? name : string.Empty);
+        var titleAr = hasArabic ? name : null;
+        return (titleEn, titleAr);
+    }
 }

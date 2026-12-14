@@ -2,13 +2,14 @@ using System.Net;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
+using Agzakhana.Application.Exceptions;
 using Agzakhana.Application.Options;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace Agzakhana.Infrastructure.AI;
 
-internal sealed class GeminiApiClient
+public sealed class GeminiApiClient
 {
     internal const string HttpClientName = "GeminiApi";
     private const string DefaultPrimaryModel = "gemini-3.8-flash";
@@ -40,16 +41,26 @@ internal sealed class GeminiApiClient
     {
         if (!HasApiKey)
         {
-            throw new InvalidOperationException(
-                "Gemini API key is not configured. Set 'Gemini:ApiKey' via dotnet user-secrets or environment variables.");
+            throw new UpstreamServiceException(
+                "Gemini AI service is not configured. Please contact the administrator.");
         }
     }
 
-    public IReadOnlyList<string> GetOrderedModels()
+    public IReadOnlyList<string> GetOrderedModels() =>
+        BuildDistinctModelList(PrimaryModel, FallbackModel, BaseModel);
+
+    /// <summary>
+    /// Text-only JSON workloads prefer BaseModel (Flash-Lite) then PrimaryModel (Flash),
+    /// avoiding expensive Pro fallback escalation.
+    /// </summary>
+    public IReadOnlyList<string> GetOrderedTextModels() =>
+        BuildDistinctModelList(BaseModel, PrimaryModel);
+
+    private static IReadOnlyList<string> BuildDistinctModelList(params string[] candidates)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var ordered = new List<string>(3);
-        foreach (var model in new[] { PrimaryModel, FallbackModel, BaseModel })
+        var ordered = new List<string>(candidates.Length);
+        foreach (var model in candidates)
         {
             if (!string.IsNullOrWhiteSpace(model) && seen.Add(model))
             {
@@ -114,7 +125,62 @@ internal sealed class GeminiApiClient
             return ExtractGeminiText(responseBody);
         }
 
-        throw new InvalidOperationException($"Gemini API request to model '{model}' failed after retry.");
+        throw new UpstreamServiceException($"Gemini AI request to model '{model}' failed after retry.");
+    }
+
+    /// <summary>
+    /// Executes a Gemini JSON request with graceful capability degradation: if the target model
+    /// rejects <c>thinkingConfig</c> or <c>responseSchema</c> with HTTP 400, retries automatically
+    /// with the rejected capability disabled.
+    /// </summary>
+    public async Task<string> GenerateJsonWithCapabilityFallbackAsync(
+        Func<bool, bool, object> buildPayload,
+        string model,
+        string operationName,
+        TimeSpan? attemptTimeout = null,
+        TimeSpan? retry429Delay = null,
+        bool allowThinkingFallback = true,
+        bool allowSchemaFallback = true,
+        CancellationToken ct = default)
+    {
+        var initialPayload = buildPayload(allowThinkingFallback, allowSchemaFallback);
+        try
+        {
+            return await GenerateContentAsync(initialPayload, modelOverride: model, attemptTimeout: attemptTimeout, retry429Delay: retry429Delay, ct: ct);
+        }
+        catch (GeminiApiException ex) when (allowThinkingFallback && IsThinkingConfigRejection(ex))
+        {
+            _logger.LogWarning(
+                "Model '{Model}' rejected {Operation} thinkingConfig with HTTP 400; retrying without thinkingConfig.",
+                model,
+                operationName);
+
+            var withoutThinking = buildPayload(false, allowSchemaFallback);
+            try
+            {
+                return await GenerateContentAsync(withoutThinking, modelOverride: model, attemptTimeout: attemptTimeout, retry429Delay: retry429Delay, ct: ct);
+            }
+            catch (GeminiApiException ex2) when (allowSchemaFallback && IsResponseSchemaRejection(ex2))
+            {
+                _logger.LogWarning(
+                    "Model '{Model}' also rejected {Operation} responseSchema with HTTP 400; retrying in plain JSON mode.",
+                    model,
+                    operationName);
+
+                var plainPayload = buildPayload(false, false);
+                return await GenerateContentAsync(plainPayload, modelOverride: model, attemptTimeout: attemptTimeout, retry429Delay: retry429Delay, ct: ct);
+            }
+        }
+        catch (GeminiApiException ex) when (allowSchemaFallback && IsResponseSchemaRejection(ex))
+        {
+            _logger.LogWarning(
+                "Model '{Model}' rejected {Operation} responseSchema with HTTP 400; retrying in plain JSON mode.",
+                model,
+                operationName);
+
+            var withoutSchema = buildPayload(allowThinkingFallback, false);
+            return await GenerateContentAsync(withoutSchema, modelOverride: model, attemptTimeout: attemptTimeout, retry429Delay: retry429Delay, ct: ct);
+        }
     }
 
     public async Task<(T Result, string UsedModel)> ExecuteWithModelFallbackAsync<T>(
@@ -135,6 +201,16 @@ internal sealed class GeminiApiClient
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 lastError = ex;
+                if (!ShouldFallbackToNextModel(ex))
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "{Operation} failed on model '{Model}' with non-retryable error; aborting model fallback.",
+                        operationName,
+                        model);
+                    ExceptionDispatchInfo.Capture(ex).Throw();
+                }
+
                 _logger.LogWarning(
                     ex,
                     "{Operation} attempt on model '{Model}' failed or timed out; trying next fallback model if available.",
@@ -148,7 +224,54 @@ internal sealed class GeminiApiClient
             ExceptionDispatchInfo.Capture(lastError).Throw();
         }
 
-        throw new InvalidOperationException($"No Gemini models were available for {operationName}.");
+        throw new UpstreamServiceException($"No Gemini AI models were available for {operationName}.");
+    }
+
+    internal static bool ShouldFallbackToNextModel(Exception ex)
+    {
+        if (ex is not GeminiApiException apiEx)
+        {
+            return true;
+        }
+
+        return apiEx.StatusCode switch
+        {
+            HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => false,
+            HttpStatusCode.BadRequest => IsModelOrFeatureCompatibilityError(apiEx.ResponseBody),
+            _ => true
+        };
+    }
+
+    internal static bool IsThinkingConfigRejection(GeminiApiException ex) =>
+        ex.StatusCode == HttpStatusCode.BadRequest &&
+        (ex.ResponseBody.Contains("thinking", StringComparison.OrdinalIgnoreCase) ||
+         ex.ResponseBody.Contains("Unknown name", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsResponseSchemaRejection(GeminiApiException ex) =>
+        ex.StatusCode == HttpStatusCode.BadRequest &&
+        (ex.ResponseBody.Contains("responseSchema", StringComparison.OrdinalIgnoreCase) ||
+         ex.ResponseBody.Contains("response_schema", StringComparison.OrdinalIgnoreCase) ||
+         ex.ResponseBody.Contains("schema", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsModelOrFeatureCompatibilityError(string responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        // Never fallback across models on bad API key or unreadable image payload
+        if (responseBody.Contains("API_KEY_INVALID", StringComparison.OrdinalIgnoreCase) ||
+            responseBody.Contains("API key not valid", StringComparison.OrdinalIgnoreCase) ||
+            responseBody.Contains("Unable to process input image", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return responseBody.Contains("not found", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("not supported", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("thinking", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("schema", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static string ExtractGeminiText(string responseBody)
@@ -271,14 +394,14 @@ internal sealed class GeminiApiClient
     }
 }
 
-internal sealed class GeminiApiException : InvalidOperationException
+internal sealed class GeminiApiException : UpstreamServiceException
 {
     public string Model { get; }
     public HttpStatusCode StatusCode { get; }
     public string ResponseBody { get; }
 
     public GeminiApiException(string model, HttpStatusCode statusCode, string responseBody)
-        : base($"Gemini API ({model}) returned HTTP {(int)statusCode}: {responseBody}")
+        : base("The AI service is temporarily unable to complete this request. Please try again shortly.")
     {
         Model = model;
         StatusCode = statusCode;

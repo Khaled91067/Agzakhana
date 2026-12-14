@@ -9,7 +9,6 @@ import {
 import { DrugDetailsCardComponent } from '../../components/drug-details-card/drug-details-card.component';
 import { SearchHeroComponent } from '../../components/search-hero/search-hero.component';
 import {
-  DrugAlternativeItem,
   DrugAlternativesResponse,
   DrugAvailabilityResponse,
   DrugDetails,
@@ -20,83 +19,20 @@ import { DrugApiService } from '../../core/services/drug-api.service';
 import { I18nService } from '../../core/services/i18n.service';
 import { NavigationService } from '../../core/services/navigation.service';
 import { ToastService } from '../../core/services/toast.service';
+import { UserLocationService } from '../../core/services/user-location.service';
 import { PrescriptionCartStore } from '../../core/stores/prescription-cart.store';
 
 @Component({
   selector: 'app-drug-page',
   standalone: true,
   imports: [SearchHeroComponent, DrugDetailsCardComponent, AlternativesGridComponent],
-  template: `
-    <app-search-hero
-      [showLandingState]="false"
-      [cartDrugIds]="cart.drugIds()"
-      [samplePrescriptions]="cart.samplePrescriptions()"
-      [isLoadingSamples]="cart.isLoadingSamples()"
-      [searchTextOverride]="searchTextOverride()"
-      (drugSelected)="onDrugSelected($event)"
-      (addToCart)="cart.addSearchItem($event)"
-      (sampleSelected)="onSampleSelected($event)"
-    />
-
-    <div class="mt-4 flex items-center justify-between">
-      <button
-        type="button"
-        (click)="nav.goBack()"
-        class="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300/90 bg-white px-3.5 py-2 text-xs font-semibold text-[#0F172A] shadow-xs transition hover:border-slate-400/70 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:shadow-none dark:hover:border-slate-500 dark:hover:bg-slate-800"
-      >
-        <span aria-hidden="true">{{ i18n.isRtl() ? '→' : '←' }}</span>
-        {{ i18n.t('common.backToSearch') }}
-      </button>
-    </div>
-
-    @if (detailsError()) {
-      <div
-        role="alert"
-        class="mx-auto mt-6 flex max-w-4xl flex-col items-start justify-between gap-4 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-rose-800 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-200 sm:flex-row sm:items-center sm:p-5"
-      >
-        <div>
-          <p class="font-bold">{{ i18n.t('app.loadDetailsErrorTitle') }}</p>
-          <p class="mt-0.5 text-sm text-rose-700 dark:text-rose-300">{{ detailsError() }}</p>
-        </div>
-        <button
-          type="button"
-          (click)="retry()"
-          class="shrink-0 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
-        >
-          {{ i18n.t('app.retry') }}
-        </button>
-      </div>
-    }
-
-    <app-drug-details-card
-      [drug]="selectedDrug()"
-      [isLoading]="isLoadingDetails()"
-      [isInCart]="isSelectedDrugInCart()"
-      [availability]="availabilityResponse()"
-      [isCheckingAvailability]="isCheckingAvailability()"
-      [availabilityError]="availabilityError()"
-      (addToCart)="cart.addDrugDetails($event)"
-      (forceRefresh)="checkAvailability(true)"
-      (variantSelected)="onVariantSelected($event)"
-    />
-
-    <app-alternatives-grid
-      [alternativesResponse]="alternativesResponse()"
-      [isLoading]="isLoadingDetails()"
-      [isLoadingPage]="isLoadingAlternativesPage()"
-      [activeFilter]="alternativesFilter()"
-      [cartDrugIds]="cart.drugIds()"
-      (selectAlternative)="onAlternativeSelected($event)"
-      (addToCart)="cart.addAlternative($event)"
-      (pageChange)="onAlternativesPageChange($event)"
-      (filterChange)="onAlternativesFilterChange($event)"
-    />
-  `
+  templateUrl: './drug-page.component.html'
 })
 export class DrugPageComponent implements OnDestroy {
   private readonly router = inject(Router);
   private readonly drugApi = inject(DrugApiService);
   private readonly toast = inject(ToastService);
+  private readonly userLocation = inject(UserLocationService);
   private readonly destroyRef = inject(DestroyRef);
   readonly i18n = inject(I18nService);
   readonly nav = inject(NavigationService);
@@ -119,6 +55,7 @@ export class DrugPageComponent implements OnDestroy {
   readonly availabilityResponse = signal<DrugAvailabilityResponse | null>(null);
   readonly isCheckingAvailability = signal(false);
   readonly availabilityError = signal<string | null>(null);
+  readonly pickupOnly = signal(false);
 
   readonly isSelectedDrugInCart = computed(() => {
     const currentId = this.selectedDrugId();
@@ -152,10 +89,6 @@ export class DrugPageComponent implements OnDestroy {
 
   onDrugSelected(item: DrugSearchItem): void {
     void this.router.navigate(['/drug', item.id]);
-  }
-
-  onAlternativeSelected(alt: DrugAlternativeItem): void {
-    void this.router.navigate(['/drug', alt.id]);
   }
 
   onVariantSelected(variantId: number): void {
@@ -218,6 +151,14 @@ export class DrugPageComponent implements OnDestroy {
     this.onAlternativesPageChange(1);
   }
 
+  onPickupOnlyChange(value: boolean): void {
+    if (this.pickupOnly() === value) {
+      return;
+    }
+    this.pickupOnly.set(value);
+    this.checkAvailability(false);
+  }
+
   checkAvailability(forceRefresh = false): void {
     const currentId = this.selectedDrugId();
     if (currentId === null) {
@@ -228,8 +169,14 @@ export class DrugPageComponent implements OnDestroy {
     this.isCheckingAvailability.set(true);
     this.availabilityError.set(null);
 
+    const coords = this.userLocation.coords();
+
     this.availabilitySub = this.drugApi
-      .getDrugAvailability(currentId, forceRefresh)
+      .getDrugAvailability(currentId, forceRefresh, {
+        lat: coords?.lat,
+        lng: coords?.lng,
+        pickupOnly: this.pickupOnly()
+      })
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (response) => {
@@ -250,26 +197,9 @@ export class DrugPageComponent implements OnDestroy {
             this.selectedDrug.update((current) =>
               current && current.id === currentId ? { ...current, imageUrl: newUrl } : current
             );
-            this.alternativesResponse.update((altRes) => {
-              if (!altRes) {
-                return altRes;
-              }
-              return {
-                ...altRes,
-                targetDrug:
-                  altRes.targetDrug.id === currentId
-                    ? { ...altRes.targetDrug, imageUrl: newUrl }
-                    : altRes.targetDrug,
-                alternatives: {
-                  ...altRes.alternatives,
-                  items: altRes.alternatives.items.map((card) => ({
-                    ...card,
-                    imageUrl: card.variants.some((v) => v.id === currentId) ? (card.imageUrl || newUrl) : card.imageUrl,
-                    variants: card.variants.map((v) => (v.id === currentId ? { ...v, imageUrl: newUrl } : v))
-                  }))
-                }
-              };
-            });
+            this.alternativesResponse.update((altRes) =>
+              altRes ? this.applyHydratedImage(altRes, currentId, newUrl) : altRes
+            );
             this.cart.updateDrugImage(currentId, newUrl);
           }
 
@@ -326,23 +256,8 @@ export class DrugPageComponent implements OnDestroy {
               resolvedDetails = { ...resolvedDetails, referencePriceEgp: avail.referencePriceEgp };
             }
             if (avail.imageUrl) {
-              const newUrl = avail.imageUrl;
-              resolvedDetails = { ...resolvedDetails, imageUrl: newUrl };
-              resolvedAlternatives = {
-                ...resolvedAlternatives,
-                targetDrug:
-                  resolvedAlternatives.targetDrug.id === drugId
-                    ? { ...resolvedAlternatives.targetDrug, imageUrl: newUrl }
-                    : resolvedAlternatives.targetDrug,
-                alternatives: {
-                  ...resolvedAlternatives.alternatives,
-                  items: resolvedAlternatives.alternatives.items.map((card) => ({
-                    ...card,
-                    imageUrl: card.variants.some((v) => v.id === drugId) ? (card.imageUrl || newUrl) : card.imageUrl,
-                    variants: card.variants.map((v) => (v.id === drugId ? { ...v, imageUrl: newUrl } : v))
-                  }))
-                }
-              };
+              resolvedDetails = { ...resolvedDetails, imageUrl: avail.imageUrl };
+              resolvedAlternatives = this.applyHydratedImage(resolvedAlternatives, drugId, avail.imageUrl);
             }
           }
 
@@ -361,5 +276,27 @@ export class DrugPageComponent implements OnDestroy {
           this.detailsError.set(this.i18n.t('app.loadDetailsError'));
         }
       });
+  }
+
+  private applyHydratedImage(
+    response: DrugAlternativesResponse,
+    drugId: number,
+    imageUrl: string
+  ): DrugAlternativesResponse {
+    return {
+      ...response,
+      targetDrug:
+        response.targetDrug.id === drugId
+          ? { ...response.targetDrug, imageUrl }
+          : response.targetDrug,
+      alternatives: {
+        ...response.alternatives,
+        items: response.alternatives.items.map((card) => ({
+          ...card,
+          imageUrl: card.variants.some((v) => v.id === drugId) ? (card.imageUrl || imageUrl) : card.imageUrl,
+          variants: card.variants.map((v) => (v.id === drugId ? { ...v, imageUrl } : v))
+        }))
+      }
+    };
   }
 }

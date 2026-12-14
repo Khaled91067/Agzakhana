@@ -114,12 +114,11 @@ public partial class DelmarAttallaPharmacyScraper : IPharmacyScraper
 
                 var imageUrl = ExtractImageUrl(item);
 
-                var hasArabic = name.Any(c => c >= '\u0600' && c <= '\u06FF');
-                var hasLatin = name.Any(c => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+                var (titleEn, titleAr) = ScraperHttpHelper.SplitBilingualTitle(name);
 
                 results.Add(new ScrapedProductCandidate(
-                    TitleEn: hasLatin || !hasArabic ? name : string.Empty,
-                    TitleAr: hasArabic ? name : null,
+                    TitleEn: titleEn,
+                    TitleAr: titleAr,
                     PriceEgp: price,
                     IsAvailable: isInStock && price.HasValue && price.Value > 0,
                     ProductUrl: productUrl,
@@ -231,25 +230,13 @@ public partial class DelmarAttallaPharmacyScraper : IPharmacyScraper
 
     private static decimal? ExtractMoneyAmount(JsonElement priceEl, string propName)
     {
-        if (!priceEl.TryGetProperty(propName, out var moneyEl) || moneyEl.ValueKind != JsonValueKind.Object ||
-            !moneyEl.TryGetProperty("amount", out var amountEl))
+        if (!priceEl.TryGetProperty(propName, out var moneyEl) || moneyEl.ValueKind != JsonValueKind.Object)
         {
             return null;
         }
 
-        if (amountEl.ValueKind == JsonValueKind.Number && amountEl.TryGetDecimal(out var dec) && dec > 0)
-        {
-            return Math.Round(dec, 2, MidpointRounding.AwayFromZero);
-        }
-
-        if (amountEl.ValueKind == JsonValueKind.String &&
-            decimal.TryParse(amountEl.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed) &&
-            parsed > 0)
-        {
-            return Math.Round(parsed, 2, MidpointRounding.AwayFromZero);
-        }
-
-        return null;
+        var dec = ScraperHttpHelper.GetPositiveDecimal(moneyEl, "amount");
+        return dec.HasValue ? Math.Round(dec.Value, 2, MidpointRounding.AwayFromZero) : null;
     }
 
     private static bool ExtractIsInStock(JsonElement item)

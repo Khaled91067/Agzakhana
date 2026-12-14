@@ -14,7 +14,9 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormControl, ReactiveFormsModule } from '@angular/forms';
+import { RouterLink } from '@angular/router';
 import {
+  Subscription,
   catchError,
   debounceTime,
   distinctUntilChanged,
@@ -32,12 +34,17 @@ import {
 import { SamplePrescription } from '../../core/models/order.models';
 import { DrugApiService } from '../../core/services/drug-api.service';
 import { I18nService } from '../../core/services/i18n.service';
-import { DrugThumbnailComponent } from '../drug-thumbnail/drug-thumbnail.component';
+import {
+  getSelectedVariant,
+  toDrugSearchItem
+} from '../../core/utils/drug-variant.utils';
+import { DosageChipsComponent } from '../ui/dosage-chips/dosage-chips.component';
+import { DrugThumbnailComponent } from '../ui/drug-thumbnail/drug-thumbnail.component';
 
 @Component({
   selector: 'app-search-hero',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule, DrugThumbnailComponent],
+  imports: [CommonModule, ReactiveFormsModule, RouterLink, DrugThumbnailComponent, DosageChipsComponent],
   templateUrl: './search-hero.component.html'
 })
 export class SearchHeroComponent implements OnInit {
@@ -101,7 +108,7 @@ export class SearchHeroComponent implements OnInit {
       : null
   );
 
-  readonly maxCollapsedChips = 4;
+  private pageSub: Subscription | null = null;
   private readonly selectedVariantByBrand = signal<Record<number, number>>({});
   private readonly expandedBrands = signal<Record<number, boolean>>({});
 
@@ -122,6 +129,8 @@ export class SearchHeroComponent implements OnInit {
         debounceTime(400),
         distinctUntilChanged(),
         tap((query) => {
+          this.pageSub?.unsubscribe();
+          this.pageSub = null;
           this.searchError.set(null);
           if (query.length < 2) {
             this.searchResults.set([]);
@@ -207,23 +216,10 @@ export class SearchHeroComponent implements OnInit {
   }
 
   getSelectedVariant(card: GroupedDrugCard): DrugVariant | null {
-    if (!card.variants || card.variants.length === 0) {
-      return null;
-    }
-
-    const chosenId = this.selectedVariantByBrand()[card.brandId];
-    if (chosenId !== undefined) {
-      const found = card.variants.find((v) => v.id === chosenId);
-      if (found) {
-        return found;
-      }
-    }
-
-    return card.variants.find((v) => v.stockStatus === 'in_stock') ?? card.variants[0];
+    return getSelectedVariant(card, this.selectedVariantByBrand());
   }
 
-  selectVariant(brandId: number, variantId: number, event: Event): void {
-    event.stopPropagation();
+  selectVariant(brandId: number, variantId: number): void {
     this.selectedVariantByBrand.update((current) => ({
       ...current,
       [brandId]: variantId
@@ -234,63 +230,23 @@ export class SearchHeroComponent implements OnInit {
     return !!this.expandedBrands()[brandId];
   }
 
-  toggleBrandExpanded(brandId: number, event: Event): void {
-    event.stopPropagation();
+  toggleBrandExpanded(brandId: number): void {
     this.expandedBrands.update((current) => ({
       ...current,
       [brandId]: !current[brandId]
     }));
   }
 
-  getVisibleVariants(card: GroupedDrugCard, active: DrugVariant): DrugVariant[] {
-    if (this.isBrandExpanded(card.brandId) || card.variants.length <= this.maxCollapsedChips) {
-      return card.variants;
-    }
-
-    const head = card.variants.slice(0, this.maxCollapsedChips);
-    if (head.some((v) => v.id === active.id)) {
-      return head;
-    }
-
-    return [...card.variants.slice(0, this.maxCollapsedChips - 1), active];
-  }
-
-  getChipClasses(variant: DrugVariant, isSelected: boolean): string {
-    if (isSelected) {
-      return 'border-[#0B1F3A] bg-[#0B1F3A] text-white shadow-2xs dark:border-white dark:bg-white dark:text-[#0B1F3A]';
-    }
-    if (variant.stockStatus === 'out_of_stock') {
-      return 'border-red-200 bg-red-50 text-red-700 hover:border-red-300 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:border-red-700';
-    }
-    return 'border-slate-300/80 bg-slate-100/80 text-slate-700 hover:border-slate-400/80 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-800';
-  }
-
   selectBrandVariant(card: GroupedDrugCard, variant: DrugVariant): void {
     this.showDropdown.set(false);
     this.highlightedIndex.set(-1);
     this.searchControl.setValue(this.i18n.pickName(card.baseBrandName, card.baseBrandNameAr).primary, { emitEvent: false });
-    this.drugSelected.emit(this.toSearchItem(card, variant));
+    this.drugSelected.emit(toDrugSearchItem(card, variant));
   }
 
   onAddVariantClick(card: GroupedDrugCard, variant: DrugVariant, event: Event): void {
     event.stopPropagation();
-    this.addToCart.emit(this.toSearchItem(card, variant));
-  }
-
-  private toSearchItem(card: GroupedDrugCard, variant: DrugVariant): DrugSearchItem {
-    return {
-      id: variant.id,
-      commercialNameEn: variant.fullName,
-      commercialNameAr: variant.nameAr ?? card.baseBrandNameAr ?? '',
-      concentration: variant.concentration,
-      route: variant.route,
-      manufacturer: null,
-      referencePriceEgp: variant.price,
-      imageUrl: variant.imageUrl ?? card.imageUrl ?? null,
-      categorySlug: card.categorySlug,
-      categoryNameEn: card.categoryNameEn,
-      categoryNameAr: card.categoryNameAr
-    };
+    this.addToCart.emit(toDrugSearchItem(card, variant));
   }
 
   changeSearchPage(nextPage: number, event: Event): void {
@@ -300,14 +256,18 @@ export class SearchHeroComponent implements OnInit {
       return;
     }
 
+    this.pageSub?.unsubscribe();
     this.isSearching.set(true);
     this.searchError.set(null);
 
-    this.drugApi
+    this.pageSub = this.drugApi
       .searchDrugs(query, nextPage, this.searchPageSize)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (result) => {
+          if (this.searchControl.value.trim() !== query) {
+            return;
+          }
           this.isSearching.set(false);
           this.searchResults.set(result.items);
           this.searchPage.set(result.page);
@@ -317,27 +277,30 @@ export class SearchHeroComponent implements OnInit {
           this.showDropdown.set(true);
         },
         error: () => {
+          if (this.searchControl.value.trim() !== query) {
+            return;
+          }
           this.isSearching.set(false);
           this.searchError.set(this.i18n.t('hero.searchError'));
         }
       });
   }
 
-  searchRangeStart(): number {
+  readonly searchRangeStart = computed(() => {
     const total = this.searchTotalCount();
     if (total <= 0) {
       return 0;
     }
     return Math.min((this.searchPage() - 1) * this.searchPageSize + 1, total);
-  }
+  });
 
-  searchRangeEnd(): number {
+  readonly searchRangeEnd = computed(() => {
     const total = this.searchTotalCount();
     if (total <= 0) {
       return 0;
     }
     return Math.min(this.searchPage() * this.searchPageSize, total);
-  }
+  });
 
   @HostListener('document:click', ['$event'])
   onDocumentClick(event: MouseEvent): void {

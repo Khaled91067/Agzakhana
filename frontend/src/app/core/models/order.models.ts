@@ -4,6 +4,9 @@ export interface OptimizeOrderRequest {
   drugIds: number[];
   allowAlternatives: boolean;
   forceRefresh: boolean;
+  lat?: number;
+  lng?: number;
+  pickupOnly?: boolean;
 }
 
 export interface PlannedDrugItem {
@@ -21,9 +24,10 @@ export interface PlannedDrugItem {
 export interface PharmacyOrderGroup {
   pharmacyId: number;
   pharmacyName: string;
-  deliveryFeeEgp: number;
+  scraperKey: string;
+  isOnlineOnly: boolean;
+  nearestDistanceKm?: number | null;
   drugsSubtotalEgp: number;
-  totalWithDeliveryEgp: number;
   items: PlannedDrugItem[];
 }
 
@@ -36,8 +40,6 @@ export interface UnfulfilledDrug {
 
 export interface OptimizeOrderResponse {
   totalDrugsCostEgp: number;
-  totalDeliveryFeesEgp: number;
-  grandTotalEgp: number;
   pharmaciesCount: number;
   estimatedSavingsEgp: number;
   pharmacyOrders: PharmacyOrderGroup[];

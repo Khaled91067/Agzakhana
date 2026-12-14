@@ -1,6 +1,6 @@
+using Agzakhana.Application.Clinical;
 using Agzakhana.Application.DTOs.AI;
 using Agzakhana.Core.Entities;
-using Agzakhana.Infrastructure.AI;
 
 namespace Agzakhana.Tests;
 

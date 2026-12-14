@@ -2,7 +2,7 @@ using Agzakhana.Application.DTOs.Categories;
 using Agzakhana.Application.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 
-namespace Agzakhana.Controllers;
+namespace Agzakhana.Api.Controllers;
 
 [ApiController]
 [Route("api/categories")]
@@ -42,11 +42,22 @@ public class CategoriesController : ControllerBase
             return NotFound();
         }
 
-        // Hydrate images only for the visible page's primary variant(s)
+        // Hydrate images only for the visible page's primary variant(s) (best-effort)
         if (result.Drugs.Items.Count > 0)
         {
             var cards = result.Drugs.Items.ToList();
-            await _imageHydrationService.HydrateGroupedCardsAsync(cards, ct);
+            try
+            {
+                await _imageHydrationService.HydrateGroupedCardsAsync(cards, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Image hydration is best-effort and must never fail category browsing
+            }
             result = result with
             {
                 Drugs = result.Drugs with { Items = cards }

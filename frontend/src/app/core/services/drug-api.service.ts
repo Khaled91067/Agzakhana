@@ -11,7 +11,10 @@ import {
   GroupedDrugCard,
   InteractionCheckResponse,
   PagedResult,
-  PrescriptionScanResponse
+  PrescriptionScanResponse,
+  SymptomSearchItem,
+  SymptomTriageRequest,
+  SymptomTriageResponse
 } from '../models/drug.models';
 
 @Injectable({
@@ -22,6 +25,7 @@ export class DrugApiService {
   private readonly apiBase = `${environment.apiBaseUrl}/api/drugs`;
   private readonly categoriesBase = `${environment.apiBaseUrl}/api/categories`;
   private readonly aiBase = `${environment.apiBaseUrl}/api/ai`;
+  private readonly symptomsBase = `${environment.apiBaseUrl}/api/symptoms`;
 
   readonly categories = signal<DrugCategory[]>([]);
   private categoriesLoaded = false;
@@ -86,9 +90,16 @@ export class DrugApiService {
 
   getDrugAvailability(
     id: number,
-    forceRefresh = false
+    forceRefresh = false,
+    options?: { lat?: number | null; lng?: number | null; pickupOnly?: boolean }
   ): Observable<DrugAvailabilityResponse> {
-    const params = new HttpParams().set('forceRefresh', String(forceRefresh));
+    let params = new HttpParams().set('forceRefresh', String(forceRefresh));
+    if (options?.lat != null && options?.lng != null) {
+      params = params.set('lat', String(options.lat)).set('lng', String(options.lng));
+    }
+    if (options?.pickupOnly) {
+      params = params.set('pickupOnly', 'true');
+    }
     return this.http.get<DrugAvailabilityResponse>(`${this.apiBase}/${id}/availability`, { params });
   }
 
@@ -100,5 +111,20 @@ export class DrugApiService {
 
   checkInteractions(drugIds: number[]): Observable<InteractionCheckResponse> {
     return this.http.post<InteractionCheckResponse>(`${this.aiBase}/check-interactions`, { drugIds });
+  }
+
+  suggestSpecialty(request: SymptomTriageRequest): Observable<SymptomTriageResponse> {
+    return this.http.post<SymptomTriageResponse>(`${this.aiBase}/suggest-specialty`, request);
+  }
+
+  searchSymptoms(query: string, limit = 10): Observable<SymptomSearchItem[]> {
+    const params = new HttpParams()
+      .set('q', query)
+      .set('limit', limit.toString());
+    return this.http.get<SymptomSearchItem[]>(`${this.symptomsBase}/search`, { params });
+  }
+
+  getSymptomQuickPicks(): Observable<SymptomSearchItem[]> {
+    return this.http.get<SymptomSearchItem[]>(`${this.symptomsBase}/quick-picks`);
   }
 }

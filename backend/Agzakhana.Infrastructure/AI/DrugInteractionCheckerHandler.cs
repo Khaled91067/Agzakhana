@@ -1,13 +1,18 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using Agzakhana.Application.Clinical;
 using Agzakhana.Application.DTOs.AI;
+using Agzakhana.Application.Exceptions;
 using Agzakhana.Application.Interfaces;
-using Microsoft.Extensions.Caching.Memory;
+using Agzakhana.Core.Entities;
 using Microsoft.Extensions.Logging;
 
 namespace Agzakhana.Infrastructure.AI;
 
-internal sealed class DrugInteractionCheckerHandler
+public sealed class DrugInteractionCheckerHandler : IDrugInteractionChecker
 {
     private const string FallbackInteractionSystemPrompt =
         "You are a senior Egyptian clinical pharmacist evaluating a patient's prescription list for clinically significant drug-drug interactions and therapeutic-class duplications. " +
@@ -19,18 +24,23 @@ internal sealed class DrugInteractionCheckerHandler
     private static readonly Lazy<string> CachedInteractionSystemPrompt = new(
         () => GeminiApiClient.LoadPromptFile("DrugInteractionChecker.md", FallbackInteractionSystemPrompt));
 
-    private static readonly TimeSpan InteractionCacheDuration = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan InteractionCacheDuration = TimeSpan.FromHours(12);
     private static readonly TimeSpan InteractionAttemptTimeout = TimeSpan.FromSeconds(28);
+    private const int InteractionMaxOutputTokens = 1024;
+    private static readonly JsonSerializerOptions CompactJsonOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
 
     private readonly GeminiApiClient _geminiClient;
     private readonly IDrugRepository _drugRepository;
-    private readonly IMemoryCache _cache;
+    private readonly IBoundedMemoryCache _cache;
     private readonly ILogger<DrugInteractionCheckerHandler> _logger;
 
     public DrugInteractionCheckerHandler(
         GeminiApiClient geminiClient,
         IDrugRepository drugRepository,
-        IMemoryCache cache,
+        IBoundedMemoryCache cache,
         ILogger<DrugInteractionCheckerHandler> logger)
     {
         _geminiClient = geminiClient;
@@ -39,7 +49,7 @@ internal sealed class DrugInteractionCheckerHandler
         _logger = logger;
     }
 
-    public async Task<InteractionCheckResponseDto> CheckAsync(
+    public async Task<InteractionCheckResponseDto> CheckInteractionsAsync(
         IReadOnlyList<int> drugIds,
         CancellationToken ct = default)
     {
@@ -63,6 +73,35 @@ internal sealed class DrugInteractionCheckerHandler
 
         var deterministicDuplicates = DrugInteractionAnalyzer.DetectDuplicateIngredients(drugs);
 
+        // Local-first short-circuit: if fewer than 2 distinct normalized active-ingredient sets exist
+        // (e.g. two brands of the exact same formula, or drugs lacking recorded ingredients),
+        // there are no cross-ingredient DDIs for Gemini to discover.
+        var distinctIngredientSets = drugs
+            .Select(d => DrugInteractionAnalyzer.ExtractIngredientTokens(d))
+            .Where(tokens => tokens.Count > 0)
+            .Select(tokens => string.Join("+", tokens))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (distinctIngredientSets.Count < 2)
+        {
+            var localResponse = deterministicDuplicates.Count > 0
+                ? BuildLocalDuplicateOnlyResponse(deterministicDuplicates)
+                : NoKnownCrossIngredientResponse();
+            _cache.Set(cacheKey, localResponse, InteractionCacheDuration);
+            return localResponse;
+        }
+
+        // Canonical pharmacology cache keyed by sorted (NormalizedIngredientsKey, Route)
+        // so generic equivalents (e.g., Panadol + Brufen vs Abimol + Marcofen) share one AI call.
+        var canonicalCacheKey = BuildCanonicalFormulaCacheKey(drugs);
+        if (_cache.TryGetValue(canonicalCacheKey, out CachedCanonicalInteraction? canonicalHit) && canonicalHit is not null)
+        {
+            var remapped = RemapCanonicalResponse(canonicalHit, drugs, deterministicDuplicates);
+            _cache.Set(cacheKey, remapped, InteractionCacheDuration);
+            return remapped;
+        }
+
         if (!_geminiClient.HasApiKey)
         {
             if (deterministicDuplicates.Count > 0)
@@ -76,25 +115,30 @@ internal sealed class DrugInteractionCheckerHandler
         var drugDescriptions = drugs.Select(d => new
         {
             commercialNameEn = d.CommercialNameEn,
-            commercialNameAr = d.CommercialNameAr,
-            activeIngredients = d.ScientificNameRaw ?? d.NormalizedIngredientsKey ?? "Unknown",
-            concentration = d.Concentration,
-            route = d.Route,
-            drugClass = d.DrugClass
+            activeIngredients = d.NormalizedIngredientsKey ?? d.ScientificNameRaw ?? "Unknown",
+            concentration = string.IsNullOrWhiteSpace(d.Concentration) ? null : d.Concentration,
+            route = string.IsNullOrWhiteSpace(d.Route) ? null : d.Route,
+            drugClass = string.IsNullOrWhiteSpace(d.DrugClass) ? null : d.DrugClass
         }).ToList();
 
-        var drugsJson = JsonSerializer.Serialize(drugDescriptions);
+        var drugsJson = JsonSerializer.Serialize(drugDescriptions, CompactJsonOptions);
 
-        InteractionCheckResponseDto? aiResult = null;
+        (InteractionCheckResponseDto Response, bool IsFallback) aiOutcome = default;
         Exception? lastError = null;
         try
         {
-            (aiResult, _) = await _geminiClient.ExecuteWithModelFallbackAsync(
-                _geminiClient.GetOrderedModels(),
+            (aiOutcome, _) = await _geminiClient.ExecuteWithModelFallbackAsync(
+                _geminiClient.GetOrderedTextModels(),
                 async (model, token) =>
                 {
-                    var rawJson = await SendInteractionWithGracefulFallbackAsync(drugsJson, model, token);
-                    return ParseInteractionResponse(rawJson);
+                    var rawJson = await _geminiClient.GenerateJsonWithCapabilityFallbackAsync(
+                        (useThinking, useSchema) => BuildInteractionPayload(drugsJson, useThinking, useSchema),
+                        model,
+                        "interaction check",
+                        attemptTimeout: InteractionAttemptTimeout,
+                        ct: token);
+                    var ok = TryParseInteractionResponse(rawJson, out var parsed);
+                    return (parsed, !ok);
                 },
                 "Interaction check",
                 ct);
@@ -104,7 +148,7 @@ internal sealed class DrugInteractionCheckerHandler
             lastError = ex;
         }
 
-        if (aiResult is null)
+        if (aiOutcome.Response is null)
         {
             if (deterministicDuplicates.Count > 0)
             {
@@ -115,10 +159,11 @@ internal sealed class DrugInteractionCheckerHandler
                 return BuildDeterministicOnlyResponse(deterministicDuplicates);
             }
 
-            throw lastError as InvalidOperationException
-                ?? new InvalidOperationException("Could not complete drug interaction check right now. Please try again.", lastError);
+            throw lastError as UpstreamServiceException
+                ?? new UpstreamServiceException("Could not complete drug interaction check right now. Please try again.", lastError);
         }
 
+        var aiResult = aiOutcome.Response;
         var mergedInteractions = DrugInteractionAnalyzer.MergeInteractions(
             deterministicDuplicates,
             aiResult.Interactions);
@@ -140,48 +185,31 @@ internal sealed class DrugInteractionCheckerHandler
             SummaryAr: summaryAr,
             Disclaimer: InteractionDisclaimer);
 
-        _cache.Set(cacheKey, finalResponse, InteractionCacheDuration);
+        // Never cache broken/fallback responses from malformed JSON
+        if (!aiOutcome.IsFallback)
+        {
+            _cache.Set(cacheKey, finalResponse, InteractionCacheDuration);
+            var nameByFormula = BuildFormulaToNameMap(drugs);
+            _cache.Set(canonicalCacheKey, new CachedCanonicalInteraction(aiResult, nameByFormula), InteractionCacheDuration);
+        }
+
         return finalResponse;
     }
 
-    private async Task<string> SendInteractionWithGracefulFallbackAsync(
-        string drugsJson,
-        string model,
-        CancellationToken ct)
-    {
-        var payload = BuildInteractionPayload(drugsJson, includeSchema: true);
-        try
-        {
-            return await _geminiClient.GenerateContentAsync(
-                payload,
-                modelOverride: model,
-                attemptTimeout: InteractionAttemptTimeout,
-                ct: ct);
-        }
-        catch (GeminiApiException ex) when (ex.StatusCode == HttpStatusCode.BadRequest)
-        {
-            _logger.LogWarning(
-                "Model '{Model}' rejected interaction responseSchema with HTTP 400; retrying with plain JSON mode. Details: {Body}",
-                model,
-                ex.ResponseBody);
-
-            var withoutSchema = BuildInteractionPayload(drugsJson, includeSchema: false);
-            return await _geminiClient.GenerateContentAsync(
-                withoutSchema,
-                modelOverride: model,
-                attemptTimeout: InteractionAttemptTimeout,
-                ct: ct);
-        }
-    }
-
-    private static object BuildInteractionPayload(string drugsJson, bool includeSchema)
+    private static object BuildInteractionPayload(string drugsJson, bool includeThinkingZero, bool includeSchema)
     {
         var generationConfig = new Dictionary<string, object>
         {
             ["temperature"] = 0.1,
             ["topP"] = 0.8,
+            ["maxOutputTokens"] = InteractionMaxOutputTokens,
             ["responseMimeType"] = "application/json"
         };
+
+        if (includeThinkingZero)
+        {
+            generationConfig["thinkingConfig"] = new { thinkingBudget = 0 };
+        }
 
         if (includeSchema)
         {
@@ -248,11 +276,12 @@ internal sealed class DrugInteractionCheckerHandler
         };
     }
 
-    private InteractionCheckResponseDto ParseInteractionResponse(string rawJson)
+    internal bool TryParseInteractionResponse(string rawJson, out InteractionCheckResponseDto result)
     {
         if (string.IsNullOrWhiteSpace(rawJson))
         {
-            return FallbackInteractionResponse();
+            result = FallbackInteractionResponse();
+            return false;
         }
 
         try
@@ -261,7 +290,8 @@ internal sealed class DrugInteractionCheckerHandler
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
-                return FallbackInteractionResponse();
+                result = FallbackInteractionResponse();
+                return false;
             }
 
             var interactions = new List<DrugInteractionDto>();
@@ -303,19 +333,106 @@ internal sealed class DrugInteractionCheckerHandler
                     ? "لم يتم رصد تفاعلات دوائية ملحوظة بين الأدوية المختارة."
                     : $"تم رصد {interactions.Count} تفاعل(ات) دوائية محتملة. يرجى المراجعة مع الصيدلي أو الطبيب.");
 
-            return new InteractionCheckResponseDto(
+            result = new InteractionCheckResponseDto(
                 OverallRisk: overallRisk,
                 Interactions: interactions,
                 SummaryEn: summaryEn,
                 SummaryAr: summaryAr,
                 Disclaimer: InteractionDisclaimer);
+            return true;
         }
         catch (JsonException ex)
         {
             _logger.LogWarning(ex, "Failed to parse Gemini drug interaction JSON.");
-            return FallbackInteractionResponse();
+            result = FallbackInteractionResponse();
+            return false;
         }
     }
+
+    internal static string BuildCanonicalFormulaCacheKey(IReadOnlyList<Drug> drugs)
+    {
+        var tuples = drugs
+            .Select(BuildDrugFormulaSignature)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase);
+
+        var joined = string.Join("||", tuples);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(joined));
+        return $"ai:interactions:formula:v1:{Convert.ToHexString(hash)}";
+    }
+
+    private static string BuildDrugFormulaSignature(Drug drug)
+    {
+        var tokens = DrugInteractionAnalyzer.ExtractIngredientTokens(drug);
+        var formula = tokens.Count > 0 ? string.Join("+", tokens) : "UNKNOWN";
+        var route = string.IsNullOrWhiteSpace(drug.Route) ? "ANY" : drug.Route.Trim().ToUpperInvariant();
+        return $"{formula}@{route}";
+    }
+
+    private static Dictionary<string, string> BuildFormulaToNameMap(IReadOnlyList<Drug> drugs)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var drug in drugs)
+        {
+            var sig = BuildDrugFormulaSignature(drug);
+            map.TryAdd(sig, drug.CommercialNameEn);
+        }
+        return map;
+    }
+
+    private static InteractionCheckResponseDto RemapCanonicalResponse(
+        CachedCanonicalInteraction cached,
+        IReadOnlyList<Drug> currentDrugs,
+        List<DrugInteractionDto> deterministicDuplicates)
+    {
+        var currentNameByFormula = BuildFormulaToNameMap(currentDrugs);
+        var oldNameToNewName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (sig, oldName) in cached.NameByFormula)
+        {
+            if (currentNameByFormula.TryGetValue(sig, out var newName))
+            {
+                oldNameToNewName[oldName] = newName;
+            }
+        }
+
+        var remappedAi = cached.AiResult.Interactions
+            .Select(i => i with
+            {
+                DrugA = oldNameToNewName.TryGetValue(i.DrugA, out var mappedA) ? mappedA : i.DrugA,
+                DrugB = oldNameToNewName.TryGetValue(i.DrugB, out var mappedB) ? mappedB : i.DrugB
+            })
+            .ToList();
+
+        var merged = DrugInteractionAnalyzer.MergeInteractions(deterministicDuplicates, remappedAi);
+        var finalRisk = DrugInteractionAnalyzer.ComputeOverallRisk(cached.AiResult.OverallRisk, merged);
+        return cached.AiResult with
+        {
+            OverallRisk = finalRisk,
+            Interactions = merged
+        };
+    }
+
+    private static InteractionCheckResponseDto BuildLocalDuplicateOnlyResponse(List<DrugInteractionDto> duplicates)
+    {
+        var risk = DrugInteractionAnalyzer.ComputeOverallRisk(null, duplicates);
+        return new InteractionCheckResponseDto(
+            OverallRisk: risk,
+            Interactions: duplicates,
+            SummaryEn: $"Detected {duplicates.Count} duplicate active-ingredient warning(s). Please review with your pharmacist or doctor.",
+            SummaryAr: $"تم رصد {duplicates.Count} تحذير(ات) بسبب تكرار المادة الفعالة. يرجى المراجعة مع الصيدلي أو الطبيب.",
+            Disclaimer: InteractionDisclaimer);
+    }
+
+    private static InteractionCheckResponseDto NoKnownCrossIngredientResponse() => new(
+        OverallRisk: "none",
+        Interactions: Array.Empty<DrugInteractionDto>(),
+        SummaryEn: "No clinically significant drug-drug interactions were identified among the available active-ingredient profiles.",
+        SummaryAr: "لم يتم رصد تفاعلات دوائية ملحوظة بين المواد الفعالة المسجلة للأدوية المختارة.",
+        Disclaimer: InteractionDisclaimer);
+
+    private sealed record CachedCanonicalInteraction(
+        InteractionCheckResponseDto AiResult,
+        Dictionary<string, string> NameByFormula);
 
     private static InteractionCheckResponseDto InsufficientDrugsResponse() => new(
         OverallRisk: "none",

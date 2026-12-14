@@ -10,6 +10,7 @@ namespace Agzakhana.Infrastructure.AI;
 public sealed class GeminiDrugCategoryClassifierService : IDrugCategoryClassifierService
 {
     private const int BatchSize = 120;
+    private const int ClassifierMaxOutputTokens = 2048;
     private static readonly TimeSpan BatchDelay = TimeSpan.FromMilliseconds(1000);
     private static readonly TimeSpan Retry429Delay = TimeSpan.FromSeconds(3);
 
@@ -17,7 +18,7 @@ public sealed class GeminiDrugCategoryClassifierService : IDrugCategoryClassifie
     private readonly GeminiApiClient _geminiClient;
     private readonly ILogger<GeminiDrugCategoryClassifierService> _logger;
 
-    internal GeminiDrugCategoryClassifierService(
+    public GeminiDrugCategoryClassifierService(
         AppDbContext dbContext,
         GeminiApiClient geminiClient,
         ILogger<GeminiDrugCategoryClassifierService> logger)
@@ -32,8 +33,6 @@ public sealed class GeminiDrugCategoryClassifierService : IDrugCategoryClassifie
         int? maxBatches = null,
         CancellationToken ct = default)
     {
-        _geminiClient.EnsureApiKeyConfigured();
-
         var categories = await _dbContext.Categories
             .AsNoTracking()
             .OrderBy(c => c.DisplayOrder)
@@ -54,84 +53,144 @@ public sealed class GeminiDrugCategoryClassifierService : IDrugCategoryClassifie
                 .ExecuteUpdateAsync(s => s.SetProperty(d => d.CategoryId, (int?)null), ct);
         }
 
+        // 1. Local-first deterministic pass: classify ~75-85% of catalog directly from Drug.DrugClass
+        var distinctDrugClasses = await _dbContext.Drugs
+            .AsNoTracking()
+            .Where(d => d.CategoryId == null && d.DrugClass != null && d.DrugClass != "")
+            .Select(d => d.DrugClass!)
+            .Distinct()
+            .ToListAsync(ct);
+
+        var classesByCategoryId = new Dictionary<int, List<string>>();
+        foreach (var rawClass in distinctDrugClasses)
+        {
+            var mappedSlug = TryMapDrugClassToCategorySlug(rawClass);
+            if (mappedSlug is null || !slugToId.TryGetValue(mappedSlug, out var catId))
+            {
+                continue;
+            }
+
+            if (!classesByCategoryId.TryGetValue(catId, out var list))
+            {
+                list = new List<string>();
+                classesByCategoryId[catId] = list;
+            }
+            list.Add(rawClass);
+        }
+
+        foreach (var (categoryId, classNames) in classesByCategoryId)
+        {
+            for (var i = 0; i < classNames.Count; i += 200)
+            {
+                var chunk = classNames.Skip(i).Take(200).ToList();
+                var affected = await _dbContext.Drugs
+                    .Where(d => d.CategoryId == null && d.DrugClass != null && chunk.Contains(d.DrugClass))
+                    .ExecuteUpdateAsync(s => s.SetProperty(d => d.CategoryId, categoryId), ct);
+                drugsUpdated += affected;
+            }
+        }
+
+        // Drugs with neither DrugClass match nor active ingredients go directly to 'other'
         var emptyScientificUpdated = await _dbContext.Drugs
-            .Where(d => d.CategoryId == null && (d.ScientificNameRaw == null || d.ScientificNameRaw == ""))
+            .Where(d => d.CategoryId == null &&
+                        (d.NormalizedIngredientsKey == null || d.NormalizedIngredientsKey == "") &&
+                        (d.ScientificNameRaw == null || d.ScientificNameRaw == ""))
             .ExecuteUpdateAsync(s => s.SetProperty(d => d.CategoryId, otherCategoryId), ct);
         drugsUpdated += emptyScientificUpdated;
 
-        var distinctScientificNames = await _dbContext.Drugs
+        // 2. Remaining unclassified drugs grouped by canonical (DrugClass, NormalizedIngredientsKey)
+        var remainingRows = await _dbContext.Drugs
             .AsNoTracking()
-            .Where(d => d.CategoryId == null && d.ScientificNameRaw != null && d.ScientificNameRaw != "")
-            .Select(d => d.ScientificNameRaw!)
-            .Distinct()
-            .OrderBy(name => name)
+            .Where(d => d.CategoryId == null)
+            .Select(d => new
+            {
+                d.Id,
+                DrugClass = d.DrugClass ?? string.Empty,
+                FormulaKey = d.NormalizedIngredientsKey ?? d.ScientificNameRaw ?? string.Empty
+            })
             .ToListAsync(ct);
 
-        var validSlugs = categories.Select(c => c.Slug).ToList();
-        var totalBatches = (int)Math.Ceiling(distinctScientificNames.Count / (double)BatchSize);
+        var groupedTargets = remainingRows
+            .GroupBy(r => (DrugClass: r.DrugClass.Trim(), FormulaKey: r.FormulaKey.Trim()))
+            .Select(g => new ClassificationGroup(
+                DrugClass: g.Key.DrugClass,
+                FormulaKey: g.Key.FormulaKey,
+                DrugIds: g.Select(x => x.Id).ToList()))
+            .OrderBy(g => g.DrugClass, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(g => g.FormulaKey, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         var distinctProcessed = 0;
         var batchesRun = 0;
 
-        for (var offset = 0; offset < distinctScientificNames.Count; offset += BatchSize)
+        if (groupedTargets.Count > 0)
         {
-            if (maxBatches.HasValue && batchesRun >= maxBatches.Value)
+            _geminiClient.EnsureApiKeyConfigured();
+
+            var validSlugs = categories.Select(c => c.Slug).ToList();
+            var totalBatches = (int)Math.Ceiling(groupedTargets.Count / (double)BatchSize);
+
+            for (var offset = 0; offset < groupedTargets.Count; offset += BatchSize)
             {
-                break;
-            }
-
-            ct.ThrowIfCancellationRequested();
-
-            var batch = distinctScientificNames.Skip(offset).Take(BatchSize).ToList();
-            batchesRun++;
-
-            _logger.LogInformation(
-                "Classifying drug category batch {Batch}/{TotalBatches} ({Count} distinct active ingredients)...",
-                batchesRun,
-                totalBatches,
-                batch.Count);
-
-            var mapping = await ClassifyBatchWithGeminiAsync(batch, validSlugs, ct);
-
-            var namesByCategoryId = new Dictionary<int, List<string>>();
-            foreach (var rawName in batch)
-            {
-                var resolvedSlug = mapping.TryGetValue(rawName, out var slug) &&
-                                   slugToId.ContainsKey(slug)
-                    ? slug
-                    : "other";
-
-                var categoryId = slugToId[resolvedSlug];
-                if (!namesByCategoryId.TryGetValue(categoryId, out var list))
+                if (maxBatches.HasValue && batchesRun >= maxBatches.Value)
                 {
-                    list = new List<string>();
-                    namesByCategoryId[categoryId] = list;
+                    break;
                 }
 
-                list.Add(rawName);
-            }
+                ct.ThrowIfCancellationRequested();
 
-            var batchUpdated = 0;
-            foreach (var (categoryId, names) in namesByCategoryId)
-            {
-                var affected = await _dbContext.Drugs
-                    .Where(d => d.CategoryId == null && d.ScientificNameRaw != null && names.Contains(d.ScientificNameRaw))
-                    .ExecuteUpdateAsync(s => s.SetProperty(d => d.CategoryId, categoryId), ct);
-                batchUpdated += affected;
-            }
+                var batch = groupedTargets.Skip(offset).Take(BatchSize).ToList();
+                batchesRun++;
 
-            drugsUpdated += batchUpdated;
-            distinctProcessed += batch.Count;
+                _logger.LogInformation(
+                    "Classifying remaining drug category batch {Batch}/{TotalBatches} ({Count} distinct groups)...",
+                    batchesRun,
+                    totalBatches,
+                    batch.Count);
 
-            _logger.LogInformation(
-                "Completed batch {Batch}/{TotalBatches}: updated {DrugsUpdated} drugs.",
-                batchesRun,
-                totalBatches,
-                batchUpdated);
+                var labels = batch
+                    .Select(g => string.IsNullOrWhiteSpace(g.DrugClass) ? g.FormulaKey : $"[{g.DrugClass}] {g.FormulaKey}")
+                    .ToList();
 
-            if (offset + BatchSize < distinctScientificNames.Count &&
-                (!maxBatches.HasValue || batchesRun < maxBatches.Value))
-            {
-                await Task.Delay(BatchDelay, ct);
+                var slugsByIndex = await ClassifyBatchWithGeminiAsync(labels, validSlugs, ct);
+
+                var idsByCategoryId = new Dictionary<int, List<int>>();
+                for (var idx = 0; idx < batch.Count; idx++)
+                {
+                    var resolvedSlug = slugsByIndex.TryGetValue(idx, out var slug) && slugToId.ContainsKey(slug)
+                        ? slug
+                        : "other";
+
+                    var categoryId = slugToId[resolvedSlug];
+                    if (!idsByCategoryId.TryGetValue(categoryId, out var idList))
+                    {
+                        idList = new List<int>();
+                        idsByCategoryId[categoryId] = idList;
+                    }
+                    idList.AddRange(batch[idx].DrugIds);
+                }
+
+                var batchUpdated = 0;
+                foreach (var (categoryId, drugIds) in idsByCategoryId)
+                {
+                    for (var i = 0; i < drugIds.Count; i += 500)
+                    {
+                        var chunk = drugIds.Skip(i).Take(500).ToList();
+                        var affected = await _dbContext.Drugs
+                            .Where(d => d.CategoryId == null && chunk.Contains(d.Id))
+                            .ExecuteUpdateAsync(s => s.SetProperty(d => d.CategoryId, categoryId), ct);
+                        batchUpdated += affected;
+                    }
+                }
+
+                drugsUpdated += batchUpdated;
+                distinctProcessed += batch.Count;
+
+                if (offset + BatchSize < groupedTargets.Count &&
+                    (!maxBatches.HasValue || batchesRun < maxBatches.Value))
+                {
+                    await Task.Delay(BatchDelay, ct);
+                }
             }
         }
 
@@ -146,74 +205,175 @@ public sealed class GeminiDrugCategoryClassifierService : IDrugCategoryClassifie
             RemainingUnclassified: remainingUnclassified);
     }
 
-    private async Task<Dictionary<string, string>> ClassifyBatchWithGeminiAsync(
-        IReadOnlyList<string> scientificNames,
+    internal static string? TryMapDrugClassToCategorySlug(string? drugClass)
+    {
+        if (string.IsNullOrWhiteSpace(drugClass))
+        {
+            return null;
+        }
+
+        var upper = drugClass.Trim().ToUpperInvariant();
+        if (upper is "." or "-" or "N/A")
+        {
+            return null;
+        }
+
+        // Clear therapeutic classes
+        if (upper.Contains("ANTIBIOTIC") || upper.Contains("ANTIBACTERIAL") || upper.Contains("PENICILLIN") ||
+            upper.Contains("CEPHALOSPORIN") || upper.Contains("MACROLIDE") || upper.Contains("QUINOLONE") ||
+            upper.Contains("TETRACYCLINE") || upper.Contains("AMINOGLYCOSIDE") || upper.Contains("SULFONAMIDE"))
+            return "antibiotics";
+
+        if (upper.Contains("ANTIDIABETIC") || upper.Contains("INSULIN") || upper.Contains("HYPOGLYCEMIC") ||
+            upper.Contains("DIABET"))
+            return "diabetes";
+
+        if (upper.Contains("OPHTHALMIC") || upper.Contains("OTIC") || upper.Contains("EYE ") || upper.Contains("EAR "))
+            return "eye-ear";
+
+        if (upper.Contains("COLD ") || upper.Contains("FLU ") || upper.Contains("COUGH") || upper.Contains("DECONGESTANT"))
+            return "cold-flu";
+
+        if (upper.Contains("BRONCHODILATOR") || upper.Contains("ASTHMA") || upper.Contains("ANTI-HISTAMINE") ||
+            upper.Contains("ANTIHISTAMINE") || upper.Contains("ANTI-ALLERGY") || upper.Contains("RESPIRATORY") ||
+            upper.Contains("EXPECTORANT") || upper.Contains("MUCOLYTIC"))
+            return "respiratory";
+
+        if (upper.Contains("NSAID") || upper.Contains("ANALGESIC") || upper.Contains("ANTIPYRETIC") ||
+            upper.Contains("ANTI-MIGRAINE") || upper.Contains("MUSCLE RELAXANT") || upper.Contains("ANTI-RHEUMATIC"))
+            return "pain-fever";
+
+        if (upper.Contains("PEPTIC") || upper.Contains("PROTON PUMP") || upper.Contains("GASTRO") ||
+            upper.Contains("ANTACID") || upper.Contains("LAXATIVE") || upper.Contains("ANTIDIARRHEAL") ||
+            upper.Contains("ANTISPASMODIC") || upper.Contains("ANTI-EMETIC") || upper.Contains("ANTIEMETIC") ||
+            upper.Contains("HEPAT") || upper.Contains("DIGESTIVE"))
+            return "gastrointestinal";
+
+        if (upper.Contains("ANTIHYPERTENSIVE") || upper.Contains("ANTIHYPERLIPIDEMIC") || upper.Contains("STATIN") ||
+            upper.Contains("CARDIO") || upper.Contains("BETA-BLOCKER") || upper.Contains("ACE INHIBITOR") ||
+            upper.Contains("CALCIUM CHANNEL") || upper.Contains("ANTICOAGULANT") || upper.Contains("ANTIPLATELET") ||
+            upper.Contains("ANTIARRHYTHMIC") || upper.Contains("DIURETIC") || upper.Contains("VASODILATOR"))
+            return "cardiovascular";
+
+        if (upper.Contains("PSYCHIATRIC") || upper.Contains("ANTI-EPILEPTIC") || upper.Contains("ANTIEPILEPTIC") ||
+            upper.Contains("ANTIDEPRESSANT") || upper.Contains("ANTIPSYCHOTIC") || upper.Contains("ANXIOLYTIC") ||
+            upper.Contains("NEUROL") || upper.Contains("ANTICONVULSANT") || upper.Contains("PARKINSON"))
+            return "neurology";
+
+        if (upper.Contains("VITAMIN") || upper.Contains("SUPPLEMENT") || upper.Contains("MINERAL") ||
+            upper.Contains("IRON ") || upper.Contains("CALCIUM ") || upper.Contains("OMEGA") || upper.Contains("TONIC"))
+            return "vitamins";
+
+        if (upper.Contains("SKIN CARE") || upper.Contains("DERMATOL") || upper.Contains("SUN BLOCK") ||
+            upper.Contains("SUNSCREEN") || upper.Contains("ACNE") || upper.Contains("EMOLLIENT") ||
+            upper.Contains("MASSAGE CREAM") || upper.Contains("SCABICIDE") || upper.Contains("TOPICAL"))
+            return "dermatology";
+
+        if (upper.Contains("HAIR CARE") || upper.Contains("ORAL CARE") || upper.Contains("ANTINEOPLASTIC") ||
+            upper.Contains("SEXUAL") || upper.Contains("CONTRACEPTIVE") || upper.Contains("COSMETIC") ||
+            upper.Contains("BABY CARE") || upper.Contains("SHAMPOO"))
+            return "other";
+
+        return null;
+    }
+
+    private async Task<Dictionary<int, string>> ClassifyBatchWithGeminiAsync(
+        IReadOnlyList<string> labels,
         IReadOnlyList<string> validSlugs,
         CancellationToken ct)
     {
         var slugList = string.Join(", ", validSlugs);
-        var itemsJson = JsonSerializer.Serialize(scientificNames);
+        var systemPrompt =
+            "You are a clinical pharmacist classifying Egyptian medications into exactly one category slug from: " +
+            $"[{slugList}]. " +
+            "Use \"other\" if unclear, cosmetic, or non-medicinal. " +
+            "Return ONLY JSON matching {\"slugs\":[\"<slug0>\",\"<slug1>\",...]} with the exact same length and order as the input array. Do not repeat input strings.";
 
-        var prompt =
-            $"You are a clinical pharmacist classifying Egyptian medications by their active ingredient(s).\n" +
-            $"Map EVERY input string in the JSON array below to EXACTLY ONE of these category slugs:\n" +
-            $"[{slugList}]\n\n" +
-            $"Rules:\n" +
-            $"- Return ONLY a valid JSON object where each key is the exact input string and each value is one of the allowed slugs.\n" +
-            $"- Use \"other\" if the ingredient is unclear, cosmetic, non-medicinal, or does not clearly belong to the other 11 categories.\n" +
-            $"- Do not omit any input string.\n\n" +
-            $"Input array:\n{itemsJson}";
+        var itemsJson = JsonSerializer.Serialize(labels);
 
-        var requestBody = new
+        object BuildPayload(bool includeThinkingZero)
         {
-            contents = new[]
+            var generationConfig = new Dictionary<string, object>
             {
-                new
-                {
-                    parts = new[] { new { text = prompt } }
-                }
-            },
-            generationConfig = new
+                ["responseMimeType"] = "application/json",
+                ["temperature"] = 0.1,
+                ["maxOutputTokens"] = ClassifierMaxOutputTokens
+            };
+            if (includeThinkingZero)
             {
-                responseMimeType = "application/json",
-                temperature = 0.1
+                generationConfig["thinkingConfig"] = new { thinkingBudget = 0 };
             }
-        };
 
-        var cleanedJson = await _geminiClient.GenerateContentAsync(
-            requestBody,
-            retry429Delay: Retry429Delay,
-            ct: ct);
+            return new
+            {
+                systemInstruction = new { parts = new[] { new { text = systemPrompt } } },
+                contents = new[]
+                {
+                    new { parts = new[] { new { text = $"Classify these {labels.Count} medication groups in exact order:\n{itemsJson}" } } }
+                },
+                generationConfig
+            };
+        }
 
-        return ParseGeminiMapping(cleanedJson);
+        var (cleanedJson, _) = await _geminiClient.ExecuteWithModelFallbackAsync(
+            _geminiClient.GetOrderedTextModels(),
+            (model, token) => _geminiClient.GenerateJsonWithCapabilityFallbackAsync(
+                (useThinking, _) => BuildPayload(useThinking),
+                model,
+                "category classification",
+                retry429Delay: Retry429Delay,
+                allowSchemaFallback: false,
+                ct: token),
+            "Category classification",
+            ct);
+
+        return ParseIndexedSlugs(cleanedJson, labels.Count);
     }
 
-    private static Dictionary<string, string> ParseGeminiMapping(string cleanedJson)
+    internal static Dictionary<int, string> ParseIndexedSlugs(string cleanedJson, int expectedCount)
     {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<int, string>(expectedCount);
         if (string.IsNullOrWhiteSpace(cleanedJson))
         {
             return result;
         }
 
-        using var mapDoc = JsonDocument.Parse(cleanedJson);
-        if (mapDoc.RootElement.ValueKind != JsonValueKind.Object)
+        try
         {
-            return result;
-        }
-
-        foreach (var prop in mapDoc.RootElement.EnumerateObject())
-        {
-            if (prop.Value.ValueKind == JsonValueKind.String)
+            using var mapDoc = JsonDocument.Parse(cleanedJson);
+            if (mapDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                mapDoc.RootElement.TryGetProperty("slugs", out var slugsEl) &&
+                slugsEl.ValueKind == JsonValueKind.Array)
             {
-                var slug = prop.Value.GetString()?.Trim();
-                if (!string.IsNullOrWhiteSpace(slug))
+                var idx = 0;
+                foreach (var item in slugsEl.EnumerateArray())
                 {
-                    result[prop.Name] = slug;
+                    if (idx >= expectedCount)
+                    {
+                        break;
+                    }
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        var slug = item.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(slug))
+                        {
+                            result[idx] = slug;
+                        }
+                    }
+                    idx++;
                 }
             }
+        }
+        catch (JsonException)
+        {
+            // Return whatever was parsed
         }
 
         return result;
     }
+
+    private sealed record ClassificationGroup(
+        string DrugClass,
+        string FormulaKey,
+        List<int> DrugIds);
 }

@@ -1,8 +1,8 @@
+using Agzakhana.Application.DTOs.Availability;
 using Agzakhana.Application.DTOs.Drugs;
 using Agzakhana.Application.Interfaces;
 using Agzakhana.Application.Options;
 using Agzakhana.Application.Services;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -15,35 +15,40 @@ public sealed class DrugImageHydrationService : IDrugImageHydrationService
     private const int MaxConcurrency = 4;
     private static readonly TimeSpan OverallTimeout = TimeSpan.FromMilliseconds(2500);
     private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromHours(12);
+    private static readonly string[] ImageScraperPriority = ["chefaa", "seif", "alfouad", "vezeeta"];
 
-    private readonly IReadOnlyList<IDrugImageProvider> _providers;
+    private readonly IReadOnlyList<IPharmacyScraper> _scrapers;
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly IMemoryCache _memoryCache;
+    private readonly IBoundedMemoryCache _boundedCache;
     private readonly IDrugSearchEngine _drugSearchEngine;
     private readonly ILogger<DrugImageHydrationService> _logger;
 
     public DrugImageHydrationService(
-        IEnumerable<IDrugImageProvider> providers,
+        IEnumerable<IPharmacyScraper> scrapers,
         IServiceScopeFactory scopeFactory,
-        IMemoryCache memoryCache,
+        IBoundedMemoryCache boundedCache,
         IDrugSearchEngine drugSearchEngine,
         ILogger<DrugImageHydrationService> logger,
         IOptions<ScrapingOptions>? scrapingOptions = null)
     {
         var options = scrapingOptions?.Value ?? new ScrapingOptions();
-        _providers = providers
-            .Where(p => !options.IsDisabled(p.ScraperKey) && !options.IsDisabled(p.SourceName))
-            .OrderBy(p => p.Priority)
+        var priorityMap = ImageScraperPriority
+            .Select((key, idx) => (key, idx))
+            .ToDictionary(x => x.key, x => x.idx, StringComparer.OrdinalIgnoreCase);
+
+        _scrapers = scrapers
+            .Where(s => priorityMap.ContainsKey(s.ScraperKey) && !options.IsDisabled(s.ScraperKey))
+            .OrderBy(s => priorityMap[s.ScraperKey])
             .ToList();
         _scopeFactory = scopeFactory;
-        _memoryCache = memoryCache;
+        _boundedCache = boundedCache;
         _drugSearchEngine = drugSearchEngine;
         _logger = logger;
     }
 
     public async Task HydrateMissingImagesAsync(IList<DrugSearchItemDto> items, CancellationToken ct = default)
     {
-        if (items.Count == 0 || _providers.Count == 0)
+        if (items.Count == 0 || _scrapers.Count == 0)
         {
             return;
         }
@@ -57,7 +62,7 @@ public sealed class DrugImageHydrationService : IDrugImageHydrationService
                 continue;
             }
 
-            if (_memoryCache.TryGetValue(GetNegativeCacheKey(item.Id), out _))
+            if (_boundedCache.TryGetValue(GetNegativeCacheKey(item.Id), out bool _))
             {
                 continue;
             }
@@ -94,7 +99,7 @@ public sealed class DrugImageHydrationService : IDrugImageHydrationService
                 }
                 else if (!timedOut && !hydrationToken.IsCancellationRequested)
                 {
-                    _memoryCache.Set(GetNegativeCacheKey(target.Drug.Id), true, NegativeCacheTtl);
+                    _boundedCache.Set(GetNegativeCacheKey(target.Drug.Id), true, NegativeCacheTtl);
                 }
             }
             catch (OperationCanceledException)
@@ -131,7 +136,7 @@ public sealed class DrugImageHydrationService : IDrugImageHydrationService
 
     public async Task HydrateGroupedCardsAsync(IList<GroupedDrugCardDto> cards, CancellationToken ct = default)
     {
-        if (cards.Count == 0 || _providers.Count == 0)
+        if (cards.Count == 0 || _scrapers.Count == 0)
         {
             return;
         }
@@ -201,24 +206,29 @@ public sealed class DrugImageHydrationService : IDrugImageHydrationService
         DrugSearchItemDto drug,
         CancellationToken ct)
     {
-        foreach (var provider in _providers)
+        var searchContext = DrugSearchContext.From(
+            drug.CommercialNameEn,
+            drug.CommercialNameAr,
+            drug.Concentration);
+
+        foreach (var scraper in _scrapers)
         {
             if (ct.IsCancellationRequested)
             {
                 return (null, true);
             }
 
-            if (_memoryCache.TryGetValue(AvailabilityService.GetCooldownCacheKey(provider.ScraperKey), out _))
+            if (_boundedCache.TryGetValue(AvailabilityService.GetCooldownCacheKey(scraper.ScraperKey), out string? _))
             {
                 continue;
             }
 
             try
             {
-                var candidate = await provider.TryGetImageUrlAsync(drug, ct);
-                if (IsValidHttpUrl(candidate))
+                var scraped = await scraper.CheckAvailabilityAsync(searchContext, ct);
+                if (scraped.IsSuccess && IsValidHttpUrl(scraped.ImageUrl))
                 {
-                    return (candidate!.Trim(), false);
+                    return (scraped.ImageUrl!.Trim(), false);
                 }
             }
             catch (OperationCanceledException)
@@ -229,8 +239,8 @@ public sealed class DrugImageHydrationService : IDrugImageHydrationService
             {
                 _logger.LogDebug(
                     ex,
-                    "Image provider '{Source}' failed for DrugId={DrugId}.",
-                    provider.SourceName,
+                    "Image scraper '{Source}' failed for DrugId={DrugId}.",
+                    scraper.ScraperKey,
                     drug.Id);
             }
         }
@@ -245,6 +255,7 @@ public sealed class DrugImageHydrationService : IDrugImageHydrationService
             using var scope = _scopeFactory.CreateScope();
             var drugRepository = scope.ServiceProvider.GetRequiredService<IDrugRepository>();
             await drugRepository.UpdateDrugImageUrlIfEmptyAsync(drugId, imageUrl, ct);
+            _boundedCache.Set(DrugImageProxyService.GetImageUrlCacheKey(drugId), imageUrl, TimeSpan.FromMinutes(30));
             await _drugSearchEngine.UpdateDrugImageAsync(drugId, imageUrl, ct);
         }
         catch (OperationCanceledException)

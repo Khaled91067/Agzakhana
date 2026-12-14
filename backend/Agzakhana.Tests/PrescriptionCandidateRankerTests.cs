@@ -1,5 +1,5 @@
+using Agzakhana.Application.Clinical;
 using Agzakhana.Application.DTOs.Drugs;
-using Agzakhana.Infrastructure.AI;
 
 namespace Agzakhana.Tests;
 

@@ -2,7 +2,7 @@ using Agzakhana.Application.DTOs.Orders;
 using Agzakhana.Application.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 
-namespace Agzakhana.Controllers;
+namespace Agzakhana.Api.Controllers;
 
 [ApiController]
 [Route("api/orders")]

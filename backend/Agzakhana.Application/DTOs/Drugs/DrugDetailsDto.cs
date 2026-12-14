@@ -1,3 +1,5 @@
+using Agzakhana.Application.DTOs.Symptoms;
+
 namespace Agzakhana.Application.DTOs.Drugs;
 
 public record DrugDetailsDto(
@@ -19,4 +21,6 @@ public record DrugDetailsDto(
     string? BaseBrandName = null,
     string? BaseBrandNameAr = null,
     string? DosageLabel = null,
-    IReadOnlyList<DrugVariantDto>? SiblingVariants = null);
+    IReadOnlyList<DrugVariantDto>? SiblingVariants = null,
+    IReadOnlyList<DrugSideEffectDto>? CommonSideEffects = null,
+    IReadOnlyList<DrugSideEffectDto>? SeriousSideEffects = null);

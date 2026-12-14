@@ -1,8 +1,9 @@
 using Agzakhana.Application.DTOs.Availability;
+using Agzakhana.Application.Helpers;
 using Agzakhana.Application.Interfaces;
 using Agzakhana.Application.Options;
+using Agzakhana.Application.Validation;
 using Agzakhana.Core.Entities;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
@@ -14,14 +15,18 @@ public class AvailabilityService : IAvailabilityService
     private static readonly TimeSpan ScraperTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan FailureCooldown = TimeSpan.FromMinutes(3);
 
+    private static readonly IReadOnlyDictionary<string, double> EmptyDistances =
+        new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
     private readonly IDrugRepository _drugRepository;
     private readonly IAvailabilityRepository _availabilityRepository;
     private readonly IReadOnlyList<IPharmacyScraper> _scrapers;
     private readonly IDrugSearchEngine? _drugSearchEngine;
     private readonly ScrapingOptions _scrapingOptions;
-    private readonly IMemoryCache? _memoryCache;
+    private readonly IBoundedMemoryCache? _boundedCache;
     private readonly AvailabilityRequestCoalescer _coalescer;
     private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly IPharmacyBranchLocator? _branchLocator;
 
     public AvailabilityService(
         IDrugRepository drugRepository,
@@ -29,33 +34,84 @@ public class AvailabilityService : IAvailabilityService
         IEnumerable<IPharmacyScraper> scrapers,
         IDrugSearchEngine? drugSearchEngine = null,
         IOptions<ScrapingOptions>? scrapingOptions = null,
-        IMemoryCache? memoryCache = null,
         AvailabilityRequestCoalescer? coalescer = null,
-        IServiceScopeFactory? scopeFactory = null)
+        IServiceScopeFactory? scopeFactory = null,
+        IPharmacyBranchLocator? branchLocator = null,
+        IBoundedMemoryCache? boundedCache = null)
     {
         _drugRepository = drugRepository;
         _availabilityRepository = availabilityRepository;
         _scrapers = scrapers.ToList();
         _drugSearchEngine = drugSearchEngine;
         _scrapingOptions = scrapingOptions?.Value ?? new ScrapingOptions();
-        _memoryCache = memoryCache;
+        _boundedCache = boundedCache;
         _coalescer = coalescer ?? new AvailabilityRequestCoalescer();
         _scopeFactory = scopeFactory;
+        _branchLocator = branchLocator;
     }
 
     public static string GetCooldownCacheKey(string scraperKey) =>
         $"scraper-cooldown:{scraperKey.Trim().ToLowerInvariant()}";
 
-    public Task<DrugAvailabilityResponseDto?> GetDrugAvailabilityAsync(
+    public async Task<DrugAvailabilityResponseDto?> GetDrugAvailabilityAsync(
         int drugId,
         bool forceRefresh = false,
+        double? lat = null,
+        double? lng = null,
+        bool pickupOnly = false,
         CancellationToken ct = default)
     {
-        return _coalescer.GetOrRunAsync(
+        var hasCoordinates = CoordinateValidator.HasValidPair(lat, lng);
+
+        var availabilityTask = _coalescer.GetOrRunAsync(
             drugId,
             forceRefresh,
             () => ExecuteInIsolatedScopeAsync(drugId, forceRefresh),
             ct);
+
+        var distancesTask = hasCoordinates && _branchLocator is not null
+            ? _branchLocator.GetNearestBranchDistancesAsync(lat!.Value, lng!.Value, ct)
+            : Task.FromResult(EmptyDistances);
+
+        await Task.WhenAll(availabilityTask, distancesTask);
+
+        var baseResult = await availabilityTask;
+        if (baseResult is null)
+        {
+            return null;
+        }
+
+        var distances = await distancesTask;
+        if (!hasCoordinates && !pickupOnly)
+        {
+            return baseResult with { Pharmacies = new List<PharmacyAvailabilityItemDto>(baseResult.Pharmacies) };
+        }
+
+        var projected = ProjectPharmacies(baseResult.Pharmacies, distances, pickupOnly);
+        return baseResult with { Pharmacies = projected };
+    }
+
+    private static List<PharmacyAvailabilityItemDto> ProjectPharmacies(
+        List<PharmacyAvailabilityItemDto> source,
+        IReadOnlyDictionary<string, double> distances,
+        bool pickupOnly)
+    {
+        var filtered = source
+            .Where(p => !pickupOnly || !p.IsOnlineOnly)
+            .Select(p =>
+                !p.IsOnlineOnly && distances.TryGetValue(p.ScraperKey, out var km)
+                    ? p with { NearestDistanceKm = km }
+                    : p)
+            .ToList();
+
+        return filtered
+            .OrderByDescending(p => p.IsAvailable)
+            .ThenBy(p => p.LivePriceEgp.HasValue ? 0 : 1)
+            .ThenBy(p => p.LivePriceEgp)
+            .ThenBy(p => ProximityHelper.GetTier(p.IsOnlineOnly, p.NearestDistanceKm))
+            .ThenBy(p => p.NearestDistanceKm ?? double.MaxValue)
+            .ThenBy(p => p.PharmacyName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     private async Task<DrugAvailabilityResponseDto?> ExecuteInIsolatedScopeAsync(
@@ -93,36 +149,55 @@ public class AvailabilityService : IAvailabilityService
         IAvailabilityRepository availabilityRepository,
         CancellationToken ct)
     {
-        var drug = await drugRepository.GetByIdWithIngredientsAsync(drugId, ct);
+        var drug = await drugRepository.GetAvailabilityTargetByIdAsync(drugId, ct);
         if (drug is null)
         {
             return null;
         }
 
-        var scrapersByKey = _scrapers
-            .Where(s => !_scrapingOptions.IsDisabled(s.ScraperKey))
-            .GroupBy(s => s.ScraperKey, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-        var searchQuery = DrugSearchQueryCleaner.Clean(drug.CommercialNameEn);
-        var brandToken = DrugSearchQueryCleaner.ExtractBrandToken(searchQuery);
-        var searchContext = new DrugSearchContext(
-            searchQuery,
-            brandToken,
-            drug.CommercialNameAr,
-            drug.Concentration,
-            drug.CommercialNameEn);
-
+        var searchContext = DrugSearchContext.From(drug.CommercialNameEn, drug.CommercialNameAr, drug.Concentration);
         var activePharmacies = (await availabilityRepository.GetActivePharmaciesAsync(ct))
             .Where(p => !_scrapingOptions.IsDisabled(p.ScraperKey))
             .ToList();
 
+        var (results, pharmaciesToScrape) = await PartitionPharmaciesByCacheTtlAsync(
+            drugId, forceRefresh, activePharmacies, availabilityRepository, ct);
+
+        var scrapedImageUrl = await ScrapeAndPersistStocksAsync(
+            drug.Id, searchContext, pharmaciesToScrape, results, availabilityRepository, ct);
+
+        var sortedPharmacies = results
+            .OrderByDescending(p => p.IsAvailable)
+            .ThenBy(p => p.LivePriceEgp.HasValue ? 0 : 1)
+            .ThenBy(p => p.LivePriceEgp)
+            .ThenBy(p => p.PharmacyName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var (resolvedImageUrl, resolvedReferencePrice) = await SyncCatalogImageAndLowestPriceAsync(
+            drug, scrapedImageUrl, sortedPharmacies, drugRepository, availabilityRepository, ct);
+
+        return new DrugAvailabilityResponseDto(
+            drug.Id,
+            drug.CommercialNameEn,
+            drug.CommercialNameAr,
+            searchContext.CleanedQueryEn,
+            resolvedReferencePrice,
+            sortedPharmacies,
+            ImageUrl: resolvedImageUrl);
+    }
+
+    private static async Task<(List<PharmacyAvailabilityItemDto> CachedResults, List<(Pharmacy Pharmacy, PharmacyDrugStock? ExistingStock)> StalePharmacies)>
+        PartitionPharmaciesByCacheTtlAsync(
+            int drugId,
+            bool forceRefresh,
+            IReadOnlyList<Pharmacy> activePharmacies,
+            IAvailabilityRepository availabilityRepository,
+            CancellationToken ct)
+    {
         var activePharmacyIds = activePharmacies.Select(p => p.Id).ToHashSet();
         var existingStocks = (await availabilityRepository.GetStocksByDrugIdAsync(drugId, ct))
             .Where(s => activePharmacyIds.Contains(s.PharmacyId))
-            .ToList();
-
-        var stocksByPharmacyId = existingStocks.ToDictionary(s => s.PharmacyId);
+            .ToDictionary(s => s.PharmacyId);
 
         var now = DateTime.UtcNow;
         var results = new List<PharmacyAvailabilityItemDto>(activePharmacies.Count);
@@ -130,16 +205,15 @@ public class AvailabilityService : IAvailabilityService
 
         foreach (var pharmacy in activePharmacies)
         {
-            stocksByPharmacyId.TryGetValue(pharmacy.Id, out var cachedStock);
+            existingStocks.TryGetValue(pharmacy.Id, out var cachedStock);
 
-            if (!forceRefresh &&
-                cachedStock is not null &&
-                (now - cachedStock.LastCheckedAt) < CacheTtl)
+            if (!forceRefresh && cachedStock is not null && (now - cachedStock.LastCheckedAt) < CacheTtl)
             {
                 results.Add(new PharmacyAvailabilityItemDto(
                     pharmacy.Id,
                     pharmacy.Name,
-                    pharmacy.DeliveryFeeEgp,
+                    pharmacy.ScraperKey,
+                    pharmacy.IsOnlineOnly,
                     cachedStock.IsAvailable,
                     cachedStock.LivePriceEgp,
                     cachedStock.ProductUrl,
@@ -153,68 +227,81 @@ public class AvailabilityService : IAvailabilityService
             }
         }
 
-        var resolvedImageUrl = drug.ImageUrl;
+        return (results, pharmaciesToScrape);
+    }
 
-        if (pharmaciesToScrape.Count > 0)
+    private async Task<string?> ScrapeAndPersistStocksAsync(
+        int drugId,
+        DrugSearchContext searchContext,
+        IReadOnlyList<(Pharmacy Pharmacy, PharmacyDrugStock? ExistingStock)> pharmaciesToScrape,
+        List<PharmacyAvailabilityItemDto> results,
+        IAvailabilityRepository availabilityRepository,
+        CancellationToken ct)
+    {
+        if (pharmaciesToScrape.Count == 0)
         {
-            var scrapeTasks = pharmaciesToScrape
-                .Select(item => ScrapePharmacyWithTimeoutAsync(
-                    drug.Id,
-                    item.Pharmacy,
-                    item.ExistingStock,
-                    searchContext,
-                    scrapersByKey,
-                    ct))
-                .ToList();
+            return null;
+        }
 
-            var scrapeOutcomes = await Task.WhenAll(scrapeTasks);
-            var stocksToUpsert = new List<PharmacyDrugStock>();
+        var scrapersByKey = _scrapers
+            .Where(s => !_scrapingOptions.IsDisabled(s.ScraperKey))
+            .GroupBy(s => s.ScraperKey, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-            foreach (var outcome in scrapeOutcomes)
+        var scrapeTasks = pharmaciesToScrape
+            .Select(item => ScrapePharmacyWithTimeoutAsync(
+                drugId,
+                item.Pharmacy,
+                item.ExistingStock,
+                searchContext,
+                scrapersByKey,
+                ct))
+            .ToList();
+
+        var scrapeOutcomes = await Task.WhenAll(scrapeTasks);
+        var stocksToUpsert = new List<PharmacyDrugStock>();
+
+        foreach (var outcome in scrapeOutcomes)
+        {
+            results.Add(outcome.ItemDto);
+            if (outcome.StockToUpsert is not null)
             {
-                results.Add(outcome.ItemDto);
-                if (outcome.StockToUpsert is not null)
-                {
-                    stocksToUpsert.Add(outcome.StockToUpsert);
-                }
-            }
-
-            if (stocksToUpsert.Count > 0)
-            {
-                await availabilityRepository.UpsertStocksAsync(stocksToUpsert, ct);
-            }
-
-            // Lazily cache the drug's image URL when not already saved
-            if (string.IsNullOrWhiteSpace(resolvedImageUrl))
-            {
-                var candidateImageUrl = scrapeOutcomes
-                    .Where(o => o.ScrapedImageUrl is not null)
-                    .OrderByDescending(o => o.ItemDto.IsAvailable)
-                    .Select(o => o.ScrapedImageUrl)
-                    .FirstOrDefault();
-
-                if (!string.IsNullOrWhiteSpace(candidateImageUrl))
-                {
-                    await availabilityRepository.UpdateDrugImageUrlIfEmptyAsync(drug.Id, candidateImageUrl, ct);
-                    if (_drugSearchEngine is not null)
-                    {
-                        await _drugSearchEngine.UpdateDrugImageAsync(drug.Id, candidateImageUrl, ct);
-                    }
-                    resolvedImageUrl = candidateImageUrl;
-                }
+                stocksToUpsert.Add(outcome.StockToUpsert);
             }
         }
 
-        var sortedPharmacies = results
-            .OrderByDescending(p => p.IsAvailable)
-            .ThenBy(p => p.LivePriceEgp.HasValue ? 0 : 1)
-            .ThenBy(p => p.LivePriceEgp)
-            .ThenBy(p => p.PharmacyName, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        if (stocksToUpsert.Count > 0)
+        {
+            await availabilityRepository.UpsertStocksAsync(stocksToUpsert, ct);
+        }
+
+        return scrapeOutcomes
+            .Where(o => o.ScrapedImageUrl is not null)
+            .OrderByDescending(o => o.ItemDto.IsAvailable)
+            .Select(o => o.ScrapedImageUrl)
+            .FirstOrDefault();
+    }
+
+    private async Task<(string? ImageUrl, decimal? ReferencePriceEgp)> SyncCatalogImageAndLowestPriceAsync(
+        DrugAvailabilityTargetDto drug,
+        string? candidateImageUrl,
+        IReadOnlyList<PharmacyAvailabilityItemDto> sortedPharmacies,
+        IDrugRepository drugRepository,
+        IAvailabilityRepository availabilityRepository,
+        CancellationToken ct)
+    {
+        var resolvedImageUrl = drug.ImageUrl;
+        if (string.IsNullOrWhiteSpace(resolvedImageUrl) && !string.IsNullOrWhiteSpace(candidateImageUrl))
+        {
+            await drugRepository.UpdateDrugImageUrlIfEmptyAsync(drug.Id, candidateImageUrl, ct);
+            if (_drugSearchEngine is not null)
+            {
+                await _drugSearchEngine.UpdateDrugImageAsync(drug.Id, candidateImageUrl, ct);
+            }
+            resolvedImageUrl = candidateImageUrl;
+        }
 
         var resolvedReferencePrice = drug.ReferencePriceEgp;
-
-        // Auto-sync lowest valid in-stock live price to SQL Server + Meilisearch
         var lowestLivePrice = sortedPharmacies
             .Where(p =>
                 p.IsAvailable &&
@@ -234,14 +321,7 @@ public class AvailabilityService : IAvailabilityService
             resolvedReferencePrice = lowestLivePrice;
         }
 
-        return new DrugAvailabilityResponseDto(
-            drug.Id,
-            drug.CommercialNameEn,
-            drug.CommercialNameAr,
-            searchQuery,
-            resolvedReferencePrice,
-            sortedPharmacies,
-            ImageUrl: resolvedImageUrl);
+        return (resolvedImageUrl, resolvedReferencePrice);
     }
 
     private async Task<ScrapeOutcome> ScrapePharmacyWithTimeoutAsync(
@@ -263,9 +343,7 @@ public class AvailabilityService : IAvailabilityService
         }
 
         var cooldownKey = GetCooldownCacheKey(pharmacy.ScraperKey);
-        if (_memoryCache is not null &&
-            _memoryCache.TryGetValue(cooldownKey, out string? cooldownReason) &&
-            !string.IsNullOrWhiteSpace(cooldownReason))
+        if (TryGetCooldownReason(cooldownKey, out var cooldownReason))
         {
             return new ScrapeOutcome(
                 BuildFailureDto(
@@ -308,9 +386,9 @@ public class AvailabilityService : IAvailabilityService
 
         if (!scraped.IsSuccess)
         {
-            if (_memoryCache is not null && ShouldTriggerCooldown(scraped))
+            if (ShouldTriggerCooldown(scraped))
             {
-                _memoryCache.Set(cooldownKey, scraped.ErrorMessage!, FailureCooldown);
+                SetCooldownReason(cooldownKey, scraped.ErrorMessage!);
             }
 
             return new ScrapeOutcome(
@@ -332,7 +410,8 @@ public class AvailabilityService : IAvailabilityService
         var dto = new PharmacyAvailabilityItemDto(
             pharmacy.Id,
             pharmacy.Name,
-            pharmacy.DeliveryFeeEgp,
+            pharmacy.ScraperKey,
+            pharmacy.IsOnlineOnly,
             scraped.IsAvailable,
             scraped.LivePriceEgp,
             scraped.ProductUrl,
@@ -366,7 +445,8 @@ public class AvailabilityService : IAvailabilityService
         return new PharmacyAvailabilityItemDto(
             pharmacy.Id,
             pharmacy.Name,
-            pharmacy.DeliveryFeeEgp,
+            pharmacy.ScraperKey,
+            pharmacy.IsOnlineOnly,
             IsAvailable: existingStock?.IsAvailable ?? false,
             LivePriceEgp: existingStock?.LivePriceEgp,
             ProductUrl: existingStock?.ProductUrl,
@@ -375,6 +455,20 @@ public class AvailabilityService : IAvailabilityService
             StatusNote: "ScrapeFailed",
             ErrorDetails: errorDetails);
     }
+
+    private bool TryGetCooldownReason(string cooldownKey, out string? reason)
+    {
+        if (_boundedCache is not null && _boundedCache.TryGetValue(cooldownKey, out reason) && !string.IsNullOrWhiteSpace(reason))
+        {
+            return true;
+        }
+
+        reason = null;
+        return false;
+    }
+
+    private void SetCooldownReason(string cooldownKey, string reason) =>
+        _boundedCache?.Set(cooldownKey, reason, FailureCooldown);
 
     private sealed record ScrapeOutcome(
         PharmacyAvailabilityItemDto ItemDto,
