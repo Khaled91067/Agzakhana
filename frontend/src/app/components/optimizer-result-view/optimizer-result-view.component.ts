@@ -1,8 +1,10 @@
 import { CommonModule } from '@angular/common';
-import { Component, inject } from '@angular/core';
+import { Component, computed, inject } from '@angular/core';
 import { I18nService } from '../../core/services/i18n.service';
 import { NavigationService } from '../../core/services/navigation.service';
+import { UserLocationService } from '../../core/services/user-location.service';
 import { PrescriptionCartStore } from '../../core/stores/prescription-cart.store';
+import { findNearestPhysicalPharmacyId } from '../../core/utils/drug-variant.utils';
 
 @Component({
   selector: 'app-optimizer-result-view',
@@ -14,6 +16,18 @@ export class OptimizerResultViewComponent {
   readonly i18n = inject(I18nService);
   readonly cart = inject(PrescriptionCartStore);
   readonly nav = inject(NavigationService);
+  readonly userLocation = inject(UserLocationService);
+
+  readonly nearestPhysicalPharmacyId = computed<number | null>(() =>
+    findNearestPhysicalPharmacyId(this.cart.optimizationResult()?.pharmacyOrders ?? [])
+  );
+
+  formatDistanceKm(km: number | null | undefined): string {
+    if (km == null) {
+      return '';
+    }
+    return this.i18n.t('location.distanceKm', { km: km.toFixed(1) });
+  }
 
   getPharmacyHeaderClasses(name: string): string {
     const lower = name.toLowerCase();

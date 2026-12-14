@@ -1,0 +1,88 @@
+<div class="relative rounded-2xl border border-slate-200/90 bg-slate-50/70 p-4 text-start dark:border-slate-800 dark:bg-slate-800/40">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div>
+      <label for="triage-med-search" class="text-sm font-bold text-[#0F172A] dark:text-slate-100">
+        {{ i18n.t('triage.currentMedsLabel') }}
+      </label>
+      <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+        {{ i18n.t('triage.currentMedsHint') }}
+      </p>
+    </div>
+
+    @if (cart.count() > 0) {
+      <button
+        type="button"
+        (click)="importFromPrescriptionCart()"
+        class="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-bold text-[#0B1F3A] transition hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-200 dark:hover:bg-blue-900/60"
+      >
+        {{ i18n.t('triage.importFromCart', { count: cart.count() }) }}
+      </button>
+    }
+  </div>
+
+  <div class="relative mt-2.5">
+    <input
+      id="triage-med-search"
+      type="text"
+      autocomplete="off"
+      [value]="medSearchText()"
+      (input)="onMedSearchInput($event)"
+      [placeholder]="i18n.t('triage.currentMedsPlaceholder')"
+      class="agz-input min-h-[44px] px-3.5 py-2 pe-9 text-sm dark:bg-slate-900"
+    />
+    @if (isSearchingMeds()) {
+      <div class="pointer-events-none absolute inset-y-0 end-0 flex items-center pe-3">
+        <svg aria-hidden="true" class="h-4 w-4 animate-spin text-[#2563EB] dark:text-blue-400" viewBox="0 0 24 24" fill="none">
+          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+        </svg>
+      </div>
+    }
+
+    @if (showMedDropdown() && medSuggestions().length > 0) {
+      <ul class="absolute inset-x-0 top-[2.95rem] z-20 max-h-56 divide-y divide-slate-100 overflow-y-auto overscroll-contain rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:divide-slate-800 dark:border-slate-700 dark:bg-slate-900">
+        @for (drug of medSuggestions(); track drug.id) {
+          <li>
+            <button
+              type="button"
+              (click)="addCurrentDrug(drug)"
+              [disabled]="isDrugSelected(drug.id)"
+              class="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-start text-xs transition hover:bg-slate-50 disabled:opacity-50 dark:text-slate-100 dark:hover:bg-slate-800"
+            >
+              <span class="truncate font-semibold">
+                {{ i18n.pickName(drug.commercialNameEn, drug.commercialNameAr).primary }}
+              </span>
+              @if (drug.concentration) {
+                <span dir="ltr" class="shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
+                  {{ drug.concentration }}
+                </span>
+              }
+            </button>
+          </li>
+        }
+      </ul>
+    }
+  </div>
+
+  @if (selectedDrugs().length > 0) {
+    <div class="mt-2.5 flex flex-wrap gap-2">
+      @for (med of selectedDrugs(); track med.id) {
+        @let medName = i18n.pickName(med.commercialNameEn, med.commercialNameAr).primary;
+        <span class="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-[#0F172A] shadow-2xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+          <span>{{ medName }}</span>
+          <button
+            type="button"
+            (click)="removeCurrentDrug(med.id)"
+            [attr.aria-label]="i18n.t('triage.removeMed', { name: medName })"
+            class="inline-flex h-4 w-4 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-white"
+          >
+            <svg aria-hidden="true" class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </span>
+      }
+    </div>
+  }
+</div>

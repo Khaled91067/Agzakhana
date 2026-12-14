@@ -1,9 +1,9 @@
 import { Component, OnInit, inject } from '@angular/core';
 import { Router, RouterOutlet } from '@angular/router';
-import { NavbarComponent } from './components/navbar/navbar.component';
+import { NavbarComponent } from './components/ui/navbar/navbar.component';
 import { PrescriptionDrawerComponent } from './components/prescription-drawer/prescription-drawer.component';
 import { PrescriptionScannerComponent } from './components/prescription-scanner/prescription-scanner.component';
-import { ToastComponent } from './components/toast/toast.component';
+import { ToastComponent } from './components/ui/toast/toast.component';
 import { DrugSearchItem } from './core/models/drug.models';
 import { DrugApiService } from './core/services/drug-api.service';
 import { I18nService } from './core/services/i18n.service';
@@ -38,6 +38,10 @@ export class App implements OnInit {
 
   goHome(): void {
     void this.router.navigate(['/']);
+  }
+
+  openTriage(): void {
+    void this.router.navigate(['/triage']);
   }
 
   onScannedDrugsAdded(payload: { drugs: DrugSearchItem[]; optimize: boolean }): void {

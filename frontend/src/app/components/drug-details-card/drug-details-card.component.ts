@@ -1,23 +1,50 @@
 import { CommonModule } from '@angular/common';
 import { Component, computed, effect, inject, input, output, signal } from '@angular/core';
+import { TranslationKey } from '../../core/i18n/translations';
 import {
   DrugAvailabilityResponse,
   DrugDetails,
-  DrugVariant,
-  PharmacyAvailabilityItem
+  DrugSideEffect,
+  DrugVariant
 } from '../../core/models/drug.models';
 import { I18nService } from '../../core/services/i18n.service';
-import { DrugThumbnailComponent } from '../drug-thumbnail/drug-thumbnail.component';
+import { DosageChipsComponent } from '../ui/dosage-chips/dosage-chips.component';
+import { DrugThumbnailComponent } from '../ui/drug-thumbnail/drug-thumbnail.component';
+import { DrugAvailabilityPanelComponent } from './drug-availability-panel.component';
+
+export type SideEffectFilter = 'all' | 'Common' | 'Serious';
+
+export interface BodySystemSideEffectGroup {
+  bodySystem: string;
+  label: string;
+  hasSerious: boolean;
+  items: DrugSideEffect[];
+}
+
+const BODY_SYSTEM_KEY_MAP: Record<string, TranslationKey> = {
+  Cardiovascular: 'bodySystem.Cardiovascular',
+  Respiratory: 'bodySystem.Respiratory',
+  Neurological: 'bodySystem.Neurological',
+  Gastrointestinal: 'bodySystem.Gastrointestinal',
+  Musculoskeletal: 'bodySystem.Musculoskeletal',
+  Dermatological: 'bodySystem.Dermatological',
+  ENT: 'bodySystem.ENT',
+  Ophthalmic: 'bodySystem.Ophthalmic',
+  Genitourinary: 'bodySystem.Genitourinary',
+  Endocrine: 'bodySystem.Endocrine',
+  Psychiatric: 'bodySystem.Psychiatric',
+  Hematologic: 'bodySystem.Hematologic',
+  Systemic: 'bodySystem.Systemic'
+};
 
 @Component({
   selector: 'app-drug-details-card',
   standalone: true,
-  imports: [CommonModule, DrugThumbnailComponent],
+  imports: [CommonModule, DrugThumbnailComponent, DosageChipsComponent, DrugAvailabilityPanelComponent],
   templateUrl: './drug-details-card.component.html'
 })
 export class DrugDetailsCardComponent {
   readonly i18n = inject(I18nService);
-  readonly maxCollapsedChips = 4;
 
   readonly drug = input<DrugDetails | null>(null);
   readonly isLoading = input<boolean>(false);
@@ -25,53 +52,121 @@ export class DrugDetailsCardComponent {
   readonly availability = input<DrugAvailabilityResponse | null>(null);
   readonly isCheckingAvailability = input<boolean>(false);
   readonly availabilityError = input<string | null>(null);
+  readonly pickupOnly = input<boolean>(false);
 
   readonly addToCart = output<DrugDetails>();
   readonly forceRefresh = output<void>();
+  readonly pickupOnlyChange = output<boolean>();
+  readonly locationChanged = output<void>();
   readonly variantSelected = output<number>();
 
   readonly isDosagesExpanded = signal(false);
+  readonly sideEffectsExpanded = signal(false);
+  readonly sideEffectFilter = signal<SideEffectFilter>('all');
 
   constructor() {
     effect(() => {
-      // Collapse dosage bar when navigating to a different brand
-      this.drug()?.baseBrandName;
+      // Collapse dosage bar and side effects panel and reset filter when navigating to a different drug/brand
+      this.drug()?.id;
       this.isDosagesExpanded.set(false);
+      this.sideEffectsExpanded.set(false);
+      this.sideEffectFilter.set('all');
     });
   }
 
-  readonly visibleSiblingVariants = computed<DrugVariant[]>(() => {
-    const current = this.drug();
-    const variants = current?.siblingVariants ?? [];
-    if (this.isDosagesExpanded() || variants.length <= this.maxCollapsedChips) {
-      return variants;
+  readonly secondaryCommercialName = computed<{ text: string; dir: 'ltr' | null } | null>(() => {
+    const d = this.drug();
+    if (!d) {
+      return null;
     }
-
-    const head = variants.slice(0, this.maxCollapsedChips);
-    if (!current || head.some((v) => v.id === current.id)) {
-      return head;
+    if (this.i18n.isRtl()) {
+      return d.baseBrandNameAr && d.commercialNameAr && d.commercialNameAr !== d.baseBrandNameAr
+        ? { text: d.commercialNameAr, dir: null }
+        : null;
     }
-
-    const activeVariant = variants.find((v) => v.id === current.id);
-    return activeVariant ? [...variants.slice(0, this.maxCollapsedChips - 1), activeVariant] : head;
+    return d.baseBrandName && d.commercialNameEn !== d.baseBrandName
+      ? { text: d.commercialNameEn, dir: 'ltr' }
+      : null;
   });
 
-  readonly inStockPharmacies = computed<PharmacyAvailabilityItem[]>(() => {
-    const avail = this.availability();
-    if (!avail) {
+  readonly seriousSideEffectsCount = computed(() => this.drug()?.seriousSideEffects?.length ?? 0);
+  readonly commonSideEffectsCount = computed(() => this.drug()?.commonSideEffects?.length ?? 0);
+  readonly totalSideEffectsCount = computed(() => this.seriousSideEffectsCount() + this.commonSideEffectsCount());
+
+  readonly hasSideEffects = computed(() => this.totalSideEffectsCount() > 0);
+
+  readonly hasBothSideEffectSeverities = computed(
+    () => this.seriousSideEffectsCount() > 0 && this.commonSideEffectsCount() > 0
+  );
+
+  readonly groupedSideEffects = computed<BodySystemSideEffectGroup[]>(() => {
+    const d = this.drug();
+    if (!d) {
       return [];
     }
-    return avail.pharmacies
-      .filter(
-        (p) =>
-          p.isAvailable &&
-          p.statusNote !== 'ScrapeFailed' &&
-          p.livePriceEgp !== null &&
-          p.livePriceEgp !== undefined &&
-          p.livePriceEgp > 0
-      )
-      .sort((a, b) => (a.livePriceEgp ?? Number.POSITIVE_INFINITY) - (b.livePriceEgp ?? Number.POSITIVE_INFINITY));
+
+    const filter = this.sideEffectFilter();
+    const serious = filter === 'Common' ? [] : (d.seriousSideEffects ?? []);
+    const common = filter === 'Serious' ? [] : (d.commonSideEffects ?? []);
+    const all = [...serious, ...common];
+
+    if (all.length === 0) {
+      return [];
+    }
+
+    const groupsMap = new Map<string, DrugSideEffect[]>();
+    for (const effect of all) {
+      const system = effect.bodySystem?.trim() || 'Systemic';
+      const bucket = groupsMap.get(system);
+      if (bucket) {
+        bucket.push(effect);
+      } else {
+        groupsMap.set(system, [effect]);
+      }
+    }
+
+    const groups: BodySystemSideEffectGroup[] = [];
+    for (const [bodySystem, items] of groupsMap.entries()) {
+      const sortedItems = [...items].sort((a, b) => {
+        if (a.severity !== b.severity) {
+          return a.severity === 'Serious' ? -1 : 1;
+        }
+        const nameA = this.i18n.pickName(a.nameEn, a.nameAr).primary;
+        const nameB = this.i18n.pickName(b.nameEn, b.nameAr).primary;
+        return nameA.localeCompare(nameB);
+      });
+
+      groups.push({
+        bodySystem,
+        label: this.bodySystemLabel(bodySystem),
+        hasSerious: sortedItems.some((item) => item.severity === 'Serious'),
+        items: sortedItems
+      });
+    }
+
+    return groups.sort((a, b) => {
+      if (a.hasSerious !== b.hasSerious) {
+        return a.hasSerious ? -1 : 1;
+      }
+      if (a.items.length !== b.items.length) {
+        return b.items.length - a.items.length;
+      }
+      return a.label.localeCompare(b.label);
+    });
   });
+
+  setSideEffectFilter(filter: SideEffectFilter): void {
+    this.sideEffectFilter.set(filter);
+  }
+
+  toggleSideEffectsExpanded(): void {
+    this.sideEffectsExpanded.update((v) => !v);
+  }
+
+  bodySystemLabel(system: string): string {
+    const key = BODY_SYSTEM_KEY_MAP[system];
+    return key ? this.i18n.t(key) : system;
+  }
 
   toggleDosagesExpanded(): void {
     this.isDosagesExpanded.update((v) => !v);
@@ -85,31 +180,7 @@ export class DrugDetailsCardComponent {
     this.variantSelected.emit(variant.id);
   }
 
-  getVariantChipClasses(variant: DrugVariant, isSelected: boolean): string {
-    if (isSelected) {
-      return 'border-[#0B1F3A] bg-[#0B1F3A] text-white shadow-2xs dark:border-white dark:bg-white dark:text-[#0B1F3A]';
-    }
-    if (variant.stockStatus === 'out_of_stock') {
-      return 'border-red-200 bg-red-50 text-red-700 hover:border-red-300 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:border-red-700';
-    }
-    return 'border-slate-300/80 bg-slate-100/80 text-slate-700 hover:border-slate-400/80 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-800';
-  }
-
-  getStatusBadge(item: PharmacyAvailabilityItem): { label: string; classes: string } {
-    if (item.statusNote === 'ScrapeFailed') {
-      return { label: this.i18n.t('details.statusUnavailable'), classes: 'bg-amber-50 text-amber-800 ring-1 ring-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:ring-amber-800/60' };
-    }
-    if (item.isAvailable) {
-      return { label: this.i18n.t('details.statusInStock'), classes: 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800/70' };
-    }
-    return { label: this.i18n.t('details.statusOutOfStock'), classes: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:ring-rose-800/60' };
-  }
-
   formatPrice(price: number | null): string {
     return this.i18n.formatPrice(price);
-  }
-
-  formatCheckedAt(isoDate: string): string {
-    return this.i18n.formatDate(isoDate);
   }
 }

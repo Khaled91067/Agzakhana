@@ -10,10 +10,6 @@ export interface DrugSearchItem {
   categorySlug?: string | null;
   categoryNameEn?: string | null;
   categoryNameAr?: string | null;
-  baseBrandName?: string | null;
-  baseBrandNameAr?: string | null;
-  dosageLabel?: string | null;
-  siblingVariants?: DrugVariant[] | null;
 }
 
 export interface DrugCategory {
@@ -60,8 +56,6 @@ export interface GroupedDrugCard {
   categoryNameEn: string | null;
   categoryNameAr: string | null;
   imageUrl?: string | null;
-  minPrice: number | null;
-  maxPrice: number | null;
   variants: DrugVariant[];
 }
 
@@ -90,18 +84,8 @@ export interface DrugDetails {
   baseBrandNameAr?: string | null;
   dosageLabel?: string | null;
   siblingVariants?: DrugVariant[] | null;
-}
-
-export interface DrugAlternativeItem {
-  id: number;
-  commercialNameEn: string;
-  commercialNameAr: string;
-  concentration: string | null;
-  route: string | null;
-  manufacturer: string | null;
-  referencePriceEgp: number | null;
-  priceDifferenceEgp: number | null;
-  imageUrl?: string | null;
+  commonSideEffects?: DrugSideEffect[] | null;
+  seriousSideEffects?: DrugSideEffect[] | null;
 }
 
 export type AlternativeMatchType = 'Exact' | 'IngredientAndRouteFallback' | 'None';
@@ -118,7 +102,8 @@ export type AvailabilityStatusNote = 'Live' | 'Cached' | 'ScrapeFailed';
 export interface PharmacyAvailabilityItem {
   pharmacyId: number;
   pharmacyName: string;
-  deliveryFeeEgp: number;
+  scraperKey: string;
+  isOnlineOnly: boolean;
   isAvailable: boolean;
   livePriceEgp: number | null;
   productUrl: string | null;
@@ -127,6 +112,7 @@ export interface PharmacyAvailabilityItem {
   statusNote: AvailabilityStatusNote;
   errorDetails?: string | null;
   matchedProductName?: string | null;
+  nearestDistanceKm?: number | null;
 }
 
 export interface DrugAvailabilityResponse {
@@ -175,4 +161,100 @@ export interface InteractionCheckResponse {
   summaryEn: string;
   summaryAr: string;
   disclaimer: string;
+}
+
+export type TriageUrgencyLevel = 'routine' | 'soon' | 'emergency';
+export type TriageGender = 'male' | 'female';
+export type TriageOnset = 'sudden' | 'gradual';
+export type TriageDuration = 'less_than_24h' | 'few_days' | 'week_or_more' | 'chronic';
+export type TriageSeverity = 'mild' | 'moderate' | 'severe';
+export type TriageConfidenceLevel = 'high' | 'medium' | 'low';
+
+export interface FollowUpAnswer {
+  questionId: string;
+  questionText: string;
+  selectedAnswer: string;
+  additionalNote: string | null;
+}
+
+export interface FollowUpQuestion {
+  id: string;
+  questionEn: string;
+  questionAr: string;
+  optionsEn: string[];
+  optionsAr: string[];
+}
+
+export type SideEffectSeverity = 'Common' | 'Serious';
+
+export interface SymptomSearchItem {
+  id: number;
+  code: string;
+  nameEn: string;
+  nameAr: string;
+  bodySystem: string;
+  isCriticalRedFlag: boolean;
+}
+
+export interface DrugSideEffect {
+  symptomId: number;
+  code: string;
+  nameEn: string;
+  nameAr: string;
+  severity: SideEffectSeverity;
+  bodySystem: string;
+}
+
+export interface DrugSideEffectAlert {
+  drugId: number;
+  drugNameEn: string;
+  drugNameAr: string;
+  activeIngredientName: string;
+  symptomId: number;
+  symptomCode: string;
+  symptomNameEn: string;
+  symptomNameAr: string;
+  severity: SideEffectSeverity;
+}
+
+export interface SymptomTriageRequest {
+  symptoms: string;
+  age: number | null;
+  gender: TriageGender | null;
+  onset: TriageOnset | null;
+  duration: TriageDuration | null;
+  severity: TriageSeverity | null;
+  associatedSymptoms: string[];
+  followUpRound: number;
+  followUpAnswers: FollowUpAnswer[];
+  forceFinalResult: boolean;
+  selectedSymptomIds: number[];
+  currentDrugIds: number[];
+}
+
+export interface SymptomTriageResponse {
+  urgencyLevel: TriageUrgencyLevel;
+  primarySpecialtyEn: string;
+  primarySpecialtyAr: string;
+  secondarySpecialtyEn: string | null;
+  secondarySpecialtyAr: string | null;
+  reasoningEn: string;
+  reasoningAr: string;
+  redFlagWarningEn: string | null;
+  redFlagWarningAr: string | null;
+  questionsForDoctorEn: string[];
+  questionsForDoctorAr: string[];
+  disclaimerEn: string;
+  disclaimerAr: string;
+  emergencyOverrideApplied: boolean;
+  needsFollowUp: boolean;
+  currentRound: number;
+  maxRounds: number;
+  followUpQuestions: FollowUpQuestion[];
+  confidenceLevel: TriageConfidenceLevel;
+  possibleConsiderationsEn: string[];
+  possibleConsiderationsAr: string[];
+  matchedRiskRuleEn: string | null;
+  matchedRiskRuleAr: string | null;
+  drugSideEffectAlerts: DrugSideEffectAlert[];
 }

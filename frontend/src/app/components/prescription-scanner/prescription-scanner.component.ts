@@ -14,6 +14,7 @@ import {
   viewChild
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Subscription } from 'rxjs';
 import {
   DrugSearchItem,
   ExtractionConfidence,
@@ -21,7 +22,13 @@ import {
 } from '../../core/models/drug.models';
 import { DrugApiService } from '../../core/services/drug-api.service';
 import { I18nService } from '../../core/services/i18n.service';
-import { DrugThumbnailComponent } from '../drug-thumbnail/drug-thumbnail.component';
+import { BodyScrollLock } from '../../core/utils/body-scroll-lock';
+import {
+  captureVideoFrameAsJpeg,
+  downscaleImageFile,
+  rotateImageUrl90AsJpeg
+} from '../../core/utils/canvas-image.utils';
+import { DrugThumbnailComponent } from '../ui/drug-thumbnail/drug-thumbnail.component';
 
 @Component({
   selector: 'app-prescription-scanner',
@@ -37,7 +44,7 @@ export class PrescriptionScannerComponent implements OnDestroy {
   private readonly cameraVideo = viewChild<ElementRef<HTMLVideoElement>>('cameraVideo');
   private readonly nativeCameraInput = viewChild<ElementRef<HTMLInputElement>>('nativeCameraInput');
   private readonly scannerPanel = viewChild<ElementRef<HTMLElement>>('scannerPanel');
-  private isScrollLocked = false;
+  private readonly scrollLock = new BodyScrollLock();
 
   readonly isOpen = input.required<boolean>();
   readonly close = output<void>();
@@ -59,6 +66,7 @@ export class PrescriptionScannerComponent implements OnDestroy {
 
   private selectedFile: File | null = null;
   private mediaStream: MediaStream | null = null;
+  private scanSub: Subscription | null = null;
   private cameraSessionId = 0;
 
   // Maps extracted item index -> chosen DrugSearchItem (or null if deselected)
@@ -78,7 +86,7 @@ export class PrescriptionScannerComponent implements OnDestroy {
   constructor() {
     effect(() => {
       const open = this.isOpen();
-      this.setBodyScrollLock(open);
+      this.scrollLock.setLocked(open);
       if (open) {
         setTimeout(() => this.scannerPanel()?.nativeElement.focus(), 0);
       } else {
@@ -88,23 +96,13 @@ export class PrescriptionScannerComponent implements OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.setBodyScrollLock(false);
+    this.cancelInFlightScan();
+    this.scrollLock.setLocked(false);
     this.stopCamera();
     const oldUrl = this.previewUrl();
     if (oldUrl) {
       URL.revokeObjectURL(oldUrl);
     }
-  }
-
-  private setBodyScrollLock(lock: boolean): void {
-    if (typeof document === 'undefined' || this.isScrollLocked === lock) {
-      return;
-    }
-    this.isScrollLocked = lock;
-    const current = Number(document.body.dataset['scrollLockCount'] || '0');
-    const next = Math.max(0, current + (lock ? 1 : -1));
-    document.body.dataset['scrollLockCount'] = String(next);
-    document.body.style.overflow = next > 0 ? 'hidden' : '';
   }
 
   @HostListener('document:keydown.escape')
@@ -115,8 +113,17 @@ export class PrescriptionScannerComponent implements OnDestroy {
   }
 
   handleClose(): void {
+    this.cancelInFlightScan();
     this.stopCamera();
     this.close.emit();
+  }
+
+  private cancelInFlightScan(): void {
+    if (this.scanSub) {
+      this.scanSub.unsubscribe();
+      this.scanSub = null;
+    }
+    this.isScanning.set(false);
   }
 
   async openCamera(): Promise<void> {
@@ -146,103 +153,43 @@ export class PrescriptionScannerComponent implements OnDestroy {
     this.nativeCameraInput()?.nativeElement.click();
   }
 
-  capturePhoto(): void {
+  async capturePhoto(): Promise<void> {
     const video = this.cameraVideo()?.nativeElement;
     if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
       this.cameraError.set(this.i18n.t('scanner.errCameraFrame'));
       return;
     }
 
-    const maxDimension = 2048;
-    const scale = Math.min(1, maxDimension / Math.max(video.videoWidth, video.videoHeight));
-    const width = Math.round(video.videoWidth * scale);
-    const height = Math.round(video.videoHeight * scale);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      this.cameraError.set(this.i18n.t('scanner.errCameraCapture'));
-      this.stopCamera();
-      return;
-    }
-
-    ctx.drawImage(video, 0, 0, width, height);
+    const file = await captureVideoFrameAsJpeg(video);
     this.stopCamera();
 
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) {
-          this.cameraError.set(this.i18n.t('scanner.errCameraEncode'));
-          return;
-        }
-        const file = new File([blob], `prescription-${Date.now()}.jpg`, { type: 'image/jpeg' });
-        this.selectFile(file);
-      },
-      'image/jpeg',
-      0.92
-    );
+    if (!file) {
+      this.cameraError.set(this.i18n.t('scanner.errCameraEncode'));
+      return;
+    }
+    void this.selectFile(file, false);
   }
 
-  rotateImage(): void {
+  async rotateImage(): Promise<void> {
     const currentUrl = this.previewUrl();
     if (!currentUrl || this.isScanning() || this.isRotating()) {
       return;
     }
 
     this.isRotating.set(true);
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const maxDimension = 2048;
-        const scale = Math.min(1, maxDimension / Math.max(img.naturalWidth, img.naturalHeight));
-        const srcW = Math.round(img.naturalWidth * scale);
-        const srcH = Math.round(img.naturalHeight * scale);
-
-        const canvas = document.createElement('canvas');
-        canvas.width = srcH;
-        canvas.height = srcW;
-
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          this.isRotating.set(false);
-          return;
-        }
-
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate(Math.PI / 2);
-        ctx.drawImage(img, -srcW / 2, -srcH / 2, srcW, srcH);
-
-        canvas.toBlob(
-          (blob) => {
-            this.isRotating.set(false);
-            if (!blob) {
-              return;
-            }
-            const baseName = (this.selectedFileName() || 'prescription.jpg').replace(/\.[^.]+$/, '');
-            const rotatedFile = new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
-            this.selectedFile = rotatedFile;
-            this.selectedFileName.set(rotatedFile.name);
-
-            const oldUrl = this.previewUrl();
-            if (oldUrl) {
-              URL.revokeObjectURL(oldUrl);
-            }
-            this.previewUrl.set(URL.createObjectURL(rotatedFile));
-          },
-          'image/jpeg',
-          0.92
-        );
-      } catch {
-        this.isRotating.set(false);
+    try {
+      const rotatedFile = await rotateImageUrl90AsJpeg(currentUrl, this.selectedFileName());
+      if (!rotatedFile) {
+        return;
       }
-    };
-    img.onerror = () => {
+
+      this.selectedFile = rotatedFile;
+      this.selectedFileName.set(rotatedFile.name);
+      URL.revokeObjectURL(currentUrl);
+      this.previewUrl.set(URL.createObjectURL(rotatedFile));
+    } finally {
       this.isRotating.set(false);
-    };
-    img.src = currentUrl;
+    }
   }
 
   private async startCameraStream(mode: 'environment' | 'user'): Promise<void> {
@@ -360,7 +307,7 @@ export class PrescriptionScannerComponent implements OnDestroy {
     inputEl.value = '';
   }
 
-  private selectFile(file: File): void {
+  private async selectFile(file: File, shouldDownscale = true): Promise<void> {
     this.cameraError.set(null);
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
     if (!allowed.includes(file.type)) {
@@ -372,15 +319,17 @@ export class PrescriptionScannerComponent implements OnDestroy {
       return;
     }
 
-    this.selectedFile = file;
-    this.selectedFileName.set(file.name);
+    const preparedFile = shouldDownscale ? await downscaleImageFile(file) : file;
+
+    this.selectedFile = preparedFile;
+    this.selectedFileName.set(preparedFile.name);
     this.scanError.set(null);
 
     const oldUrl = this.previewUrl();
     if (oldUrl) {
       URL.revokeObjectURL(oldUrl);
     }
-    this.previewUrl.set(URL.createObjectURL(file));
+    this.previewUrl.set(URL.createObjectURL(preparedFile));
 
     this.runScan();
   }
@@ -390,16 +339,18 @@ export class PrescriptionScannerComponent implements OnDestroy {
       return;
     }
 
+    this.cancelInFlightScan();
     this.isScanning.set(true);
     this.scanError.set(null);
     this.scanResult.set(null);
     this.selectedByRow.set({});
 
-    this.drugApi
+    this.scanSub = this.drugApi
       .scanPrescription(this.selectedFile)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (response) => {
+          this.scanSub = null;
           this.scanResult.set(response);
           const initialSelection: Record<number, DrugSearchItem | null> = {};
           response.items.forEach((item, index) => {
@@ -409,6 +360,7 @@ export class PrescriptionScannerComponent implements OnDestroy {
           this.isScanning.set(false);
         },
         error: (err) => {
+          this.scanSub = null;
           this.isScanning.set(false);
           const msg = err?.error?.detail || err?.error?.message || this.i18n.t('scanner.errScanFailed');
           this.scanError.set(msg);

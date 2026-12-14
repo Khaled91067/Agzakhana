@@ -9,6 +9,7 @@ export class NavigationService {
   private readonly router = inject(Router);
   private readonly location = inject(Location);
 
+  private static readonly MaxHistoryEntries = 50;
   private readonly historyStack: string[] = [];
   private lastTriggerWasPopstate = false;
 
@@ -26,6 +27,9 @@ export class NavigationService {
           }
         } else if (this.historyStack[this.historyStack.length - 1] !== event.urlAfterRedirects) {
           this.historyStack.push(event.urlAfterRedirects);
+          if (this.historyStack.length > NavigationService.MaxHistoryEntries) {
+            this.historyStack.shift();
+          }
         }
         this.lastTriggerWasPopstate = false;
       }

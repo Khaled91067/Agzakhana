@@ -3,7 +3,6 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Router } from '@angular/router';
 import { Subscription, catchError, of } from 'rxjs';
 import {
-  DrugAlternativeItem,
   DrugDetails,
   DrugSearchItem,
   InteractionCheckResponse
@@ -13,6 +12,7 @@ import { DrugApiService } from '../services/drug-api.service';
 import { I18nService } from '../services/i18n.service';
 import { OrderApiService } from '../services/order-api.service';
 import { ToastService } from '../services/toast.service';
+import { UserLocationService } from '../services/user-location.service';
 
 @Injectable({
   providedIn: 'root'
@@ -22,6 +22,7 @@ export class PrescriptionCartStore {
   private readonly orderApi = inject(OrderApiService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
+  private readonly userLocation = inject(UserLocationService);
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
 
@@ -30,6 +31,7 @@ export class PrescriptionCartStore {
 
   readonly items = signal<DrugSearchItem[]>([]);
   readonly allowAlternatives = signal(true);
+  readonly pickupOnly = signal(false);
   readonly isDrawerOpen = signal(false);
   readonly isScannerOpen = signal(false);
 
@@ -88,6 +90,37 @@ export class PrescriptionCartStore {
     this.allowAlternatives.set(allow);
   }
 
+  setPickupOnly(pickupOnly: boolean, reoptimizeIfActive = false): void {
+    if (this.pickupOnly() === pickupOnly) {
+      return;
+    }
+    this.pickupOnly.set(pickupOnly);
+    if (reoptimizeIfActive && this.optimizationResult() !== null && this.items().length > 0) {
+      this.optimize(false);
+    }
+  }
+
+  async toggleSortByNearest(): Promise<void> {
+    if (this.userLocation.hasLocation()) {
+      this.userLocation.clearLocation();
+      if (this.optimizationResult() !== null && this.items().length > 0) {
+        this.optimize(false);
+      }
+      return;
+    }
+
+    const granted = await this.userLocation.requestLocation();
+    if (granted) {
+      if (this.optimizationResult() !== null && this.items().length > 0) {
+        this.optimize(false);
+      }
+      return;
+    }
+
+    const key = this.userLocation.status() === 'unsupported' ? 'location.unsupported' : 'location.denied';
+    this.toast.show(this.i18n.t(key), 'warning');
+  }
+
   loadSamplePrescriptions(): void {
     this.isLoadingSamples.set(true);
     this.orderApi
@@ -122,19 +155,6 @@ export class PrescriptionCartStore {
       manufacturer: drug.manufacturer,
       referencePriceEgp: drug.referencePriceEgp,
       imageUrl: drug.imageUrl
-    });
-  }
-
-  addAlternative(alt: DrugAlternativeItem): void {
-    this.addSearchItem({
-      id: alt.id,
-      commercialNameEn: alt.commercialNameEn,
-      commercialNameAr: alt.commercialNameAr,
-      concentration: alt.concentration,
-      route: alt.route,
-      manufacturer: alt.manufacturer,
-      referencePriceEgp: alt.referencePriceEgp,
-      imageUrl: alt.imageUrl
     });
   }
 
@@ -238,11 +258,16 @@ export class PrescriptionCartStore {
       this.checkInteractions();
     }
 
+    const coords = this.userLocation.coords();
+
     this.optimizeSub = this.orderApi
       .optimizeOrder({
         drugIds: cart.map((d) => d.id),
         allowAlternatives: this.allowAlternatives(),
-        forceRefresh
+        forceRefresh,
+        lat: coords?.lat,
+        lng: coords?.lng,
+        pickupOnly: this.pickupOnly()
       })
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({

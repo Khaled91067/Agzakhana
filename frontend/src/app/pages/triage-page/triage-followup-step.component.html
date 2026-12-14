@@ -1,0 +1,114 @@
+<div class="mt-6 space-y-5 border-t border-slate-200/90 pt-6 dark:border-slate-800" aria-live="polite">
+  <div class="text-start">
+    <span class="inline-flex items-center rounded-full bg-amber-50 px-3 py-1 text-xs font-bold text-amber-900 ring-1 ring-amber-200 dark:bg-amber-950/60 dark:text-amber-200 dark:ring-amber-800/70">
+      {{ i18n.t('triage.followUpBadge', { round: result().currentRound + 1, max: result().maxRounds }) }}
+    </span>
+    <h2 class="mt-2.5 text-lg font-bold text-[#0F172A] dark:text-slate-100 sm:text-xl">
+      {{ i18n.t('triage.followUpTitle') }}
+    </h2>
+    <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400 sm:text-sm">
+      {{ i18n.t('triage.followUpSubtitle') }}
+    </p>
+  </div>
+
+  @if (accumulatedAnswers().length > 0) {
+    <div class="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 text-start dark:border-slate-800 dark:bg-slate-800/50">
+      <p class="text-xs font-bold text-slate-600 dark:text-slate-300">
+        {{ i18n.t('triage.previousAnswersLabel') }}
+      </p>
+      <ul class="mt-1.5 space-y-1 text-xs text-slate-700 dark:text-slate-300">
+        @for (prev of accumulatedAnswers(); track prev.questionId + $index) {
+          <li>
+            <span class="font-semibold">{{ prev.questionText }}</span> — {{ prev.selectedAnswer }}
+          </li>
+        }
+      </ul>
+    </div>
+  }
+
+  <form (submit)="onSubmit($event)" novalidate class="space-y-5">
+    @for (q of result().followUpQuestions; track q.id; let idx = $index) {
+      <fieldset class="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-4 text-start dark:border-slate-800 dark:bg-slate-950/40">
+        <legend class="px-1 text-sm font-bold text-[#0F172A] dark:text-slate-100">
+          {{ idx + 1 }}. {{ i18n.isRtl() ? q.questionAr : q.questionEn }}
+        </legend>
+        <div class="mt-3 flex flex-wrap gap-2">
+          @for (opt of (i18n.isRtl() ? q.optionsAr : q.optionsEn); track opt) {
+            <button
+              type="button"
+              (click)="selectOption(q.id, opt)"
+              [disabled]="isLoading()"
+              [attr.aria-pressed]="currentRoundSelections()[q.id] === opt"
+              class="min-h-[40px] rounded-xl border px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] sm:text-sm"
+              [ngClass]="
+                currentRoundSelections()[q.id] === opt
+                  ? 'border-[#0B1F3A] bg-[#0B1F3A] text-white shadow-2xs dark:border-blue-500 dark:bg-blue-600'
+                  : 'border-slate-300 bg-white text-[#0F172A] hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              "
+            >
+              {{ opt }}
+            </button>
+          }
+        </div>
+      </fieldset>
+    }
+
+    <div>
+      <label for="triage-round-note" class="block text-xs font-bold text-[#0F172A] dark:text-slate-100">
+        {{ i18n.t('triage.followUpNoteLabel') }}
+      </label>
+      <input
+        id="triage-round-note"
+        type="text"
+        maxlength="250"
+        [value]="roundNote()"
+        (input)="onRoundNoteInput($event)"
+        [placeholder]="i18n.t('triage.followUpNotePlaceholder')"
+        class="agz-input mt-1.5 min-h-[44px] px-3.5 py-2 text-sm"
+      />
+    </div>
+
+    @if (validationError()) {
+      <p role="alert" class="text-xs font-semibold text-rose-700 dark:text-rose-400">
+        {{ i18n.t('triage.errFollowUpRequired') }}
+      </p>
+    }
+
+    <div class="flex flex-wrap items-center gap-3 pt-1">
+      <button
+        type="submit"
+        [disabled]="isLoading()"
+        class="agz-btn-primary min-h-[46px] gap-2 px-5 py-2.5 text-sm font-bold shadow-sm disabled:cursor-wait disabled:opacity-65"
+      >
+        @if (isLoading()) {
+          <svg aria-hidden="true" class="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+          </svg>
+          {{ i18n.t('triage.submitting') }}
+        } @else {
+          {{ i18n.t('triage.followUpContinue') }}
+          <span aria-hidden="true">{{ i18n.isRtl() ? '←' : '→' }}</span>
+        }
+      </button>
+
+      <button
+        type="button"
+        (click)="skipToFinal.emit()"
+        [disabled]="isLoading()"
+        class="agz-btn-secondary min-h-[46px] px-4 py-2.5 text-sm text-[#0B1F3A] disabled:opacity-60"
+      >
+        {{ i18n.t('triage.followUpSkip') }}
+      </button>
+
+      <button
+        type="button"
+        (click)="startOver.emit()"
+        [disabled]="isLoading()"
+        class="inline-flex min-h-[46px] items-center justify-center rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-600 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+      >
+        {{ i18n.t('triage.startOver') }}
+      </button>
+    </div>
+  </form>
+</div>

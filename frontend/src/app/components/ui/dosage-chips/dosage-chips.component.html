@@ -1,0 +1,39 @@
+<div
+  class="flex flex-wrap"
+  [ngClass]="containerClass()"
+  role="group"
+  [attr.aria-label]="ariaLabel()"
+>
+  @for (variant of visibleVariants(); track variant.id) {
+    <button
+      type="button"
+      (click)="onSelect(variant, $event)"
+      [attr.aria-pressed]="activeId() === variant.id"
+      [attr.title]="variant.stockStatus === 'out_of_stock' ? i18n.t('common.outOfStockTooltip') : variant.fullName"
+      dir="ltr"
+      [class]="chipBaseClass()"
+      [ngClass]="chipClasses(variant, activeId() === variant.id)"
+    >
+      @if (variant.stockStatus === 'out_of_stock') {
+        <span
+          class="h-1.5 w-1.5 shrink-0 rounded-full"
+          [ngClass]="activeId() === variant.id ? 'bg-red-300' : 'bg-red-500'"
+        ></span>
+      }
+      <span [class]="labelClass()">{{ variant.dosageLabel }}</span>
+    </button>
+  }
+  @if (variants().length > maxCollapsed()) {
+    <button
+      type="button"
+      (click)="onToggleExpand($event)"
+      [class]="expandButtonClass()"
+    >
+      {{
+        expanded()
+          ? i18n.t('common.showLess')
+          : i18n.t('common.moreCount', { count: variants().length - maxCollapsed() })
+      }}
+    </button>
+  }
+</div>

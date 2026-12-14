@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, inject } from '@angular/core';
-import { I18nService } from '../../core/services/i18n.service';
-import { ToastService } from '../../core/services/toast.service';
+import { I18nService } from '../../../core/services/i18n.service';
+import { ToastService } from '../../../core/services/toast.service';
 
 @Component({
   selector: 'app-toast-stack',
